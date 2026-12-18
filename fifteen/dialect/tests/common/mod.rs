@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use tempfile::TempDir;
-use turso::{Builder, Connection, Database, Value};
+use turso::{Builder, Connection, Database, Statement, Value};
 
 /// A database that the commit d2eda7d8cc wrote, before the SQLite frontend
 /// lost custom types. It has STRUCT and UNION types, a STRICT table with
@@ -24,6 +24,18 @@ pub async fn open_database(path: &str) -> turso::Result<Database> {
 
 pub async fn open(path: &str) -> turso::Result<Connection> {
     open_database(path).await?.connect()
+}
+
+/// A connection to a database that more than one process opens.
+pub async fn open_for_processes(path: &str) -> Connection {
+    Builder::new_local(path)
+        .experimental_custom_types(true)
+        .experimental_multiprocess_wal(true)
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap()
 }
 
 pub fn show(value: &Value) -> String {
@@ -47,6 +59,19 @@ pub async fn rows(conn: &Connection, sql: &str) -> Vec<String> {
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.unwrap_or_else(|e| panic!("{sql}: {e}")) {
+        let values: Vec<String> = (0..row.column_count())
+            .map(|i| show(&row.get_value(i).unwrap()))
+            .collect();
+        out.push(values.join("|"));
+    }
+    out
+}
+
+/// The rows of a prepared statement, each as its values joined with `|`.
+pub async fn rows_of(statement: &mut Statement) -> Vec<String> {
+    let mut rows = statement.query(()).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
         let values: Vec<String> = (0..row.column_count())
             .map(|i| show(&row.get_value(i).unwrap()))
             .collect();

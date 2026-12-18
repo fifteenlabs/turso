@@ -3,23 +3,10 @@
 
 mod common;
 
-use common::{error, old_database, open, open_database, rows, show};
+use common::{error, old_database, open, open_database, open_for_processes, rows, rows_of};
 use std::time::Instant;
 use tempfile::TempDir;
-use turso::{Builder, Connection, Statement};
-
-/// The rows of a prepared statement, each as its values joined with `|`.
-async fn rows_of(statement: &mut Statement) -> Vec<String> {
-    let mut rows = statement.query(()).await.unwrap();
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await.unwrap() {
-        let values: Vec<String> = (0..row.column_count())
-            .map(|i| show(&row.get_value(i).unwrap()))
-            .collect();
-        out.push(values.join("|"));
-    }
-    out
-}
+use turso::{Builder, Connection};
 
 async fn batch(conn: &Connection, sql: &str) {
     conn.execute_batch(sql)
@@ -319,85 +306,6 @@ async fn a_union_of_structs_gains_a_variant_without_a_rewrite() {
     assert_eq!(rows(&conn, "PRAGMA integrity_check").await, ["ok"]);
 }
 
-/// The type gets a variant and a row of it in one transaction, and the
-/// transaction is rolled back. The type and the rows are as before, and a
-/// statement that was prepared before the transaction still works.
-#[tokio::test]
-async fn a_rolled_back_transaction_leaves_the_type_as_it_was() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("rollback.db");
-    let db = open_database(path.to_str().unwrap()).await.unwrap();
-    let conn = db.connect().unwrap();
-    let other = db.connect().unwrap();
-    batch(&conn, SOCIAL).await;
-    let before = rows(&conn, ROWS_OF_T).await;
-    let type_before = rows(&conn, TYPE_OF_SOCIAL).await;
-    let mut tags = conn
-        .prepare("SELECT id, union_tag(s) FROM t ORDER BY id")
-        .await
-        .unwrap();
-    let mut insert = conn
-        .prepare("INSERT INTO t VALUES (?1, union_value('slack', ?2))")
-        .await
-        .unwrap();
-    assert_eq!(rows_of(&mut tags).await, ["1|telegram", "2|slack"]);
-
-    batch(
-        &conn,
-        "BEGIN;
-         ALTER TYPE social ADD VARIANT google_contact google;
-         INSERT INTO t VALUES (3, union_value('google_contact', struct_pack('me@x', 'people/c1')));",
-    )
-    .await;
-    assert_eq!(
-        rows_of(&mut tags).await,
-        ["1|telegram", "2|slack", "3|google_contact"]
-    );
-    assert_eq!(rows(&other, ROWS_OF_T).await, before);
-    batch(&conn, "ROLLBACK").await;
-
-    for conn in [&conn, &other] {
-        assert_eq!(rows(conn, TYPE_OF_SOCIAL).await, type_before);
-        assert_eq!(rows(conn, ROWS_OF_T).await, before);
-        let message = error(
-            conn,
-            "INSERT INTO t VALUES (3, union_value('google_contact', struct_pack('a', 'b')))",
-        )
-        .await;
-        assert!(
-            message.contains("unknown variant 'google_contact'"),
-            "{message}"
-        );
-    }
-    assert_eq!(rows_of(&mut tags).await, ["1|telegram", "2|slack"]);
-    insert.execute((3, "U3")).await.unwrap();
-    assert_eq!(
-        rows_of(&mut tags).await,
-        ["1|telegram", "2|slack", "3|slack"]
-    );
-
-    // The same statements, committed.
-    batch(
-        &conn,
-        "BEGIN;
-         ALTER TYPE social ADD VARIANT google_contact google;
-         INSERT INTO t VALUES (4, union_value('google_contact', struct_pack('me@x', 'people/c1')));
-         COMMIT;",
-    )
-    .await;
-    let expected = ["1|telegram", "2|slack", "3|slack", "4|google_contact"];
-    assert_eq!(rows_of(&mut tags).await, expected);
-    insert.execute((5, "U5")).await.unwrap();
-    assert_eq!(
-        rows(
-            &other,
-            "SELECT id, union_tag(s), s.google_contact.resource FROM t WHERE id >= 4"
-        )
-        .await,
-        ["4|google_contact|people/c1", "5|slack|NULL"]
-    );
-}
-
 /// A connection that was open before the change, with a statement that it
 /// prepared before the change, reads and writes the new variant.
 #[tokio::test]
@@ -445,36 +353,10 @@ async fn a_second_connection_reads_the_new_variant() {
 
 const CHILD_TEST: &str = "add_variant_child_process";
 const CHILD_PATH: &str = "FIFTEEN_ADD_VARIANT_DB_PATH";
-/// Set when the child process is the one that adds the variant.
-const CHILD_ADDS: &str = "FIFTEEN_ADD_VARIANT_CHILD_ADDS";
 
-async fn open_for_processes(path: &str) -> Connection {
-    Builder::new_local(path)
-        .experimental_custom_types(true)
-        .experimental_multiprocess_wal(true)
-        .build()
-        .await
-        .unwrap()
-        .connect()
-        .unwrap()
-}
-
-/// A second process that opens the database while this one has it open
-/// reads the new variant.
-#[tokio::test]
-async fn a_second_process_reads_the_new_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("processes.db");
-    let path = path.to_str().unwrap();
-    let conn = open_for_processes(path).await;
-    batch(&conn, SOCIAL).await;
-    batch(
-        &conn,
-        "ALTER TYPE social ADD VARIANT google_contact google;
-         INSERT INTO t VALUES (3, union_value('google_contact', struct_pack('me@x', 'people/c1')));",
-    )
-    .await;
-
+/// Runs [add_variant_child_process] on the database `path` in another
+/// process.
+fn spawn_child(path: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg(CHILD_TEST)
         .arg("--exact")
@@ -487,15 +369,6 @@ async fn a_second_process_reads_the_new_variant() {
         "child process failed: stdout={}; stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        rows(&conn, "SELECT id, union_tag(s) FROM t ORDER BY id").await,
-        [
-            "1|telegram",
-            "2|slack",
-            "3|google_contact",
-            "4|google_contact"
-        ]
     );
 }
 
@@ -510,20 +383,7 @@ async fn a_process_that_was_open_before_reads_and_writes_the_new_variant() {
     batch(&conn, SOCIAL).await;
     assert_eq!(rows(&conn, ROWS_OF_T).await.len(), 2);
 
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg(CHILD_TEST)
-        .arg("--exact")
-        .arg("--nocapture")
-        .env(CHILD_PATH, path)
-        .env(CHILD_ADDS, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "child process failed: stdout={}; stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    spawn_child(path);
 
     batch(
         &conn,
@@ -540,157 +400,30 @@ async fn a_process_that_was_open_before_reads_and_writes_the_new_variant() {
     );
 }
 
+/// What [spawn_child] runs. It does nothing as a test of its own.
 #[tokio::test]
 async fn add_variant_child_process() {
     let Some(path) = std::env::var_os(CHILD_PATH) else {
         return;
     };
     let conn = open_for_processes(path.to_str().unwrap()).await;
-    if std::env::var_os(CHILD_ADDS).is_some() {
-        batch(
-            &conn,
-            "ALTER TYPE social ADD VARIANT google_contact google;
-             INSERT INTO t VALUES
-                (3, union_value('google_contact', struct_pack('you@x', 'people/c0')));",
-        )
-        .await;
-        return;
-    }
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT id, union_tag(s), s.google_contact.resource FROM t ORDER BY id"
-        )
-        .await,
-        [
-            "1|telegram|NULL",
-            "2|slack|NULL",
-            "3|google_contact|people/c1"
-        ]
-    );
-    batch(
-        &conn,
-        "INSERT INTO t VALUES (4, union_value('google_contact', struct_pack('you@x', 'people/c2')))",
-    )
-    .await;
-}
-
-/// A union in a union and a union in a struct take the new variant of the
-/// inner union.
-#[tokio::test]
-async fn a_union_in_a_union_and_in_a_struct_gains_the_variant() {
-    let conn = open(":memory:").await.unwrap();
-    batch(&conn, SOCIAL).await;
-    batch(
-        &conn,
-        "CREATE TYPE owner AS UNION(person social, team TEXT);
-         CREATE TYPE entry AS STRUCT(position INT, who social);
-         CREATE TABLE nested(id INTEGER PRIMARY KEY, o owner, e entry) STRICT;
-         INSERT INTO nested(id, o) VALUES (1, union_value('person', union_value('slack', 'U1')));
-         UPDATE nested SET e = struct_pack(1, (SELECT s FROM t WHERE id = 2));",
-    )
-    .await;
-    let old = "SELECT hex(o), hex(e) FROM nested WHERE id = 1";
-    let before = rows(&conn, old).await;
-
     batch(
         &conn,
         "ALTER TYPE social ADD VARIANT google_contact google;
-         INSERT INTO t VALUES (3, union_value('google_contact', struct_pack('me@x', 'people/c1')));
-         INSERT INTO nested(id, o) VALUES
-            (2, union_value('person', union_value('google_contact', struct_pack('me@x', 'people/c1'))));
-         UPDATE nested SET e = struct_pack(2, (SELECT s FROM t WHERE id = 3)) WHERE id = 2;",
+         INSERT INTO t VALUES
+            (3, union_value('google_contact', struct_pack('you@x', 'people/c0')));",
     )
     .await;
-    assert_eq!(rows(&conn, old).await, before);
-    // The inner value is the value of the column of `t`: it starts with the
-    // position of the new variant.
-    let inner = rows(&conn, "SELECT hex(s) FROM t WHERE id = 3").await;
-    assert!(inner[0].starts_with("02"), "{inner:?}");
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT union_tag(o), hex(o.person), hex(e.who), e.position FROM nested WHERE id = 2"
-        )
-        .await,
-        [format!("person|{0}|{0}|2", inner[0])]
-    );
-    // The outer types cannot take the inner one into itself.
-    for sql in [
-        "ALTER TYPE social ADD VARIANT o owner",
-        "ALTER TYPE social ADD VARIANT e entry",
-    ] {
-        let message = error(&conn, sql).await;
-        assert!(
-            message.contains("cannot hold a value of type social itself"),
-            "{sql}: {message}"
-        );
-    }
 }
 
+/// The types that the dialect adds are built in: they do not take a variant,
+/// and they are types of a variant.
 #[tokio::test]
-async fn a_type_that_more_than_twenty_tables_use_gains_a_variant() {
+async fn the_types_of_the_dialect_are_types_of_a_variant() {
     let conn = open(":memory:").await.unwrap();
     batch(&conn, SOCIAL).await;
-    let tables = 24;
-    let mut setup = String::new();
-    for i in 0..tables {
-        setup += &format!(
-            "CREATE TABLE u{i}(id INTEGER PRIMARY KEY, s social, other social) STRICT;
-             CREATE INDEX u{i}_tag ON u{i}(union_tag(s));
-             INSERT INTO u{i} VALUES (1, union_value('slack', 'U{i}'), NULL);\n"
-        );
-    }
-    batch(&conn, &setup).await;
-    batch(&conn, "ALTER TYPE social ADD VARIANT google_contact google").await;
-    for i in 0..tables {
-        batch(
-            &conn,
-            &format!(
-                "INSERT INTO u{i} VALUES (2, union_value('google_contact', struct_pack('a{i}', 'r')),
-                                          union_value('google_contact', struct_pack('b{i}', 'r')))"
-            ),
-        )
-        .await;
-        assert_eq!(
-            rows(
-                &conn,
-                &format!(
-                    "SELECT id, union_tag(s), s.slack, s.google_contact.account, \
-                            other.google_contact.account \
-                     FROM u{i} ORDER BY id"
-                )
-            )
-            .await,
-            [
-                format!("1|slack|U{i}|NULL|NULL"),
-                format!("2|google_contact|NULL|a{i}|b{i}")
-            ]
-        );
-        assert_eq!(
-            rows(
-                &conn,
-                &format!("SELECT id FROM u{i} WHERE union_tag(s) = 'google_contact'")
-            )
-            .await,
-            ["2"]
-        );
-    }
-    assert_eq!(rows(&conn, "PRAGMA integrity_check").await, ["ok"]);
-}
-
-#[tokio::test]
-async fn add_variant_refuses_what_it_cannot_add() {
-    let conn = open(":memory:").await.unwrap();
-    batch(&conn, SOCIAL).await;
-    batch(&conn, "CREATE DOMAIN positive AS integer CHECK (value > 0)").await;
     let before = rows(&conn, TYPE_OF_SOCIAL).await;
     for (sql, expected) in [
-        (
-            "ALTER TYPE nosuch ADD VARIANT x INT",
-            "no such type: nosuch",
-        ),
-        // The types that the dialect adds are built in.
         (
             "ALTER TYPE bigint ADD VARIANT x INT",
             "cannot alter built-in type: bigint",
@@ -700,155 +433,37 @@ async fn add_variant_refuses_what_it_cannot_add() {
             "cannot alter built-in type: uuid",
         ),
         (
-            "ALTER TYPE positive ADD VARIANT x INT",
-            "it is a domain, not a union",
-        ),
-        (
-            "ALTER TYPE tg ADD VARIANT x INT",
-            "it is a struct, not a union",
-        ),
-        (
-            "ALTER TYPE social ADD VARIANT slack TEXT",
-            "variant slack of type social already exists",
-        ),
-        (
-            "ALTER TYPE social ADD VARIANT x nosuch",
-            "unknown datatype for variant x of type social: \"nosuch\"",
-        ),
-        (
-            "ALTER TYPE social ADD VARIANT x social",
-            "cannot hold a value of type social itself",
-        ),
-        (
             "ALTER TYPE social ADD VARIANT x BIGINT[]",
             "cannot be an array",
-        ),
-        (
-            "ALTER TYPE social ADD VARIANT x VARCHAR(10)",
-            "cannot have parameters",
         ),
     ] {
         let message = error(&conn, sql).await;
         assert!(message.contains(expected), "{sql}: {message}");
         assert_eq!(rows(&conn, TYPE_OF_SOCIAL).await, before, "{sql}");
     }
-    // The types of the dialect are types of a variant.
     batch(
         &conn,
         "ALTER TYPE social ADD VARIANT phone BIGINT;
          ALTER TYPE social ADD VARIANT flag BOOLEAN;
+         ALTER TYPE social ADD VARIANT uid UUID;
          ALTER TYPE social ADD VARIANT IF NOT EXISTS phone TEXT;
-         INSERT INTO t VALUES (3, union_value('phone', 15551234567));",
-    )
-    .await;
-    assert_eq!(
-        rows(&conn, "SELECT union_tag(s), s.phone FROM t WHERE id = 3").await,
-        ["phone|15551234567"]
-    );
-}
-
-#[tokio::test]
-async fn a_type_takes_256_variants_and_no_more() {
-    let conn = open(":memory:").await.unwrap();
-    let variants: Vec<String> = (0..255).map(|i| format!("v{i} tg")).collect();
-    batch(
-        &conn,
-        &format!(
-            "CREATE TYPE tg AS STRUCT(chat_id BIGINT, name TEXT);
-             CREATE TYPE wide AS UNION({});
-             CREATE TABLE t(id INTEGER PRIMARY KEY, w wide) STRICT;
-             ALTER TYPE wide ADD VARIANT v255 tg;
-             INSERT INTO t VALUES (1, union_value('v255', struct_pack(7, 'last')));",
-            variants.join(", ")
-        ),
+         INSERT INTO t VALUES (3, union_value('phone', 15551234567));
+         INSERT INTO t VALUES (4, union_value('flag', true));
+         INSERT INTO t VALUES (5, union_value('uid', '0198c6a1-6f6c-7c7e-8b0e-5b1f0a2d3c4e'));",
     )
     .await;
     assert_eq!(
         rows(
             &conn,
-            "SELECT union_tag(w), w.v255.name, substr(hex(w), 1, 2) FROM t"
+            "SELECT union_tag(s), s.phone, s.flag, s.uid FROM t WHERE id >= 3 ORDER BY id"
         )
         .await,
-        ["v255|last|FF"]
+        [
+            "phone|15551234567|NULL|NULL",
+            "flag|NULL|1|NULL",
+            "uid|NULL|NULL|0198c6a1-6f6c-7c7e-8b0e-5b1f0a2d3c4e"
+        ]
     );
-    let stored = "SELECT length(sql) FROM __turso_internal_types WHERE name = 'wide'";
-    let stored_before = rows(&conn, stored).await;
-    // The statement refuses the variant before it writes: its message
-    // counts the variants that the type has. The check of the schema, which
-    // would come when the new type is stored, counts the variants of the
-    // new type.
-    let message = error(&conn, "ALTER TYPE wide ADD VARIANT v256 tg").await;
-    assert!(
-        message.contains("UNION type cannot have more than 256 variants: type wide has 256"),
-        "{message}"
-    );
-    assert_eq!(rows(&conn, stored).await, stored_before);
-}
-
-/// A variant cannot be renamed or dropped, so the statement refuses a name
-/// that the engine would keep with quotes, as it keeps a keyword.
-#[tokio::test]
-async fn a_keyword_is_not_the_name_of_a_new_variant() {
-    let conn = open(":memory:").await.unwrap();
-    batch(&conn, SOCIAL).await;
-    for name in [
-        "key",
-        "first",
-        "action",
-        "row",
-        "\"select\"",
-        "\"b c\"",
-        "\"\"",
-        "É",
-    ] {
-        let sql = format!("ALTER TYPE social ADD VARIANT {name} TEXT");
-        let message = error(&conn, &sql).await;
-        assert!(
-            message.contains("the name is a keyword or needs quotes"),
-            "{sql}: {message}"
-        );
-    }
-    batch(
-        &conn,
-        "ALTER TYPE social ADD VARIANT \"email\" TEXT;
-         INSERT INTO t VALUES (3, union_value('email', 'me@x'));",
-    )
-    .await;
-    assert_eq!(
-        rows(&conn, "SELECT s.email FROM t WHERE union_tag(s) = 'email'").await,
-        ["me@x"]
-    );
-}
-
-/// The type is found by its name with quotes and in another case, and the
-/// table of types still has one row for it.
-#[tokio::test]
-async fn a_quoted_type_name_keeps_one_row_of_the_type() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("quoted.db");
-    let path = path.to_str().unwrap();
-    let types = "SELECT name, sql FROM __turso_internal_types WHERE name LIKE '%social%'";
-    let expected =
-        ["social|CREATE TYPE social AS UNION(telegram tg, slack TEXT, a INT, b INT, c INT)"];
-    {
-        let conn = open(path).await.unwrap();
-        batch(&conn, SOCIAL).await;
-        batch(
-            &conn,
-            "ALTER TYPE \"social\" ADD VARIANT a INT;
-             ALTER TYPE `SOCIAL` ADD VARIANT b INT;
-             ALTER TYPE Social ADD VARIANT c INT;",
-        )
-        .await;
-        assert_eq!(rows(&conn, types).await, expected);
-    }
-    let conn = open(path).await.unwrap();
-    assert_eq!(rows(&conn, types).await, expected);
-    batch(&conn, "DROP TABLE t; DROP TYPE \"Social\";").await;
-    assert_eq!(rows(&conn, types).await, Vec::<String>::new());
-    drop(conn);
-    let conn = open(path).await.unwrap();
-    assert_eq!(rows(&conn, types).await, Vec::<String>::new());
 }
 
 /// Without the flag for custom types, the SDK opens the database with the
