@@ -131,9 +131,7 @@ pub fn alter_enum_values(
             altered[at].label.clone_from(to);
         }
         ast::AlterTypeBody::AddVariant { .. } => {
-            return Err(LimboError::ParseError(
-                "an enum type has labels, not variants: use ADD VALUE".to_string(),
-            ));
+            unreachable!("translate_alter_type sends ADD VARIANT to translate_add_union_variant")
         }
     }
     Ok(Some(AlteredEnum {
