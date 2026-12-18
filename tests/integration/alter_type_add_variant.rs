@@ -967,7 +967,7 @@ pub(super) fn multiprocess_opts() -> DatabaseOpts {
 }
 
 /// Runs `statements`, which have `;` between them, in another process.
-fn run_in_another_process(path: &str, statements: &str) {
+pub(super) fn run_in_another_process(path: &str, statements: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg(CHILD_TEST)
         .arg("--exact")

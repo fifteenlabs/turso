@@ -4,10 +4,11 @@
 
 use super::alter_type_add_variant::{
     collect, connect, error_of, memory_conn, multiprocess_opts, next_row, open, open_with, rows,
-    run, temp_db, try_rows, TYPES,
+    run, run_in_another_process, temp_db, try_rows, TYPES,
 };
 use std::sync::Arc;
-use turso_core::Connection;
+use tempfile::TempDir;
+use turso_core::{Connection, DatabaseOpts, Value};
 
 const POINT: &[&str] = &[
     "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
@@ -1024,4 +1025,598 @@ fn create_type_takes_the_place_of_a_dropped_field() {
         rows(&conn, "SELECT count(*) FROM __turso_internal_types"),
         ["2"]
     );
+}
+
+const FIELDS_OF_T: &str = "SELECT id, p.x, p.y FROM t ORDER BY id";
+
+#[test]
+fn rollback_gives_the_fields_back() {
+    let (_dir, path) = temp_db("rollback.db");
+    let db = open(&path);
+    let conn = connect(&db);
+    let other = connect(&db);
+    run(&conn, POINT);
+    let before = rows(&conn, BYTES_OF_T);
+    let type_before = rows(&conn, TYPE_OF_POINT);
+    let mut fields = conn.prepare(FIELDS_OF_T).unwrap();
+    assert_eq!(collect(&mut fields).unwrap(), ["1|1|a", "2|2|b"]);
+    fields.reset().unwrap();
+
+    run(
+        &conn,
+        &[
+            "BEGIN",
+            "ALTER TYPE point ADD FIELD z INT",
+            "ALTER TYPE point DROP FIELD y",
+            "ALTER TYPE point RENAME FIELD z TO zz",
+            "INSERT INTO t VALUES (3, struct_pack(3, NULL, 30))",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, zz INT)"]
+    );
+    assert_eq!(rows(&conn, "SELECT p.zz FROM t WHERE id = 3"), ["30"]);
+    // The other connection does not see a change that is not committed.
+    assert_eq!(rows(&other, TYPE_OF_POINT), type_before);
+    assert_eq!(rows(&other, FIELDS_OF_T), ["1|1|a", "2|2|b"]);
+    assert_error(&other, "SELECT p.zz FROM t", "zz");
+    run(&conn, &["ROLLBACK"]);
+
+    for conn in [&conn, &other] {
+        assert_eq!(rows(conn, TYPE_OF_POINT), type_before);
+        assert_eq!(rows(conn, BYTES_OF_T), before);
+        assert_eq!(rows(conn, FIELDS_OF_T), ["1|1|a", "2|2|b"]);
+        assert_error(conn, "SELECT p.zz FROM t", "zz");
+        assert_error(
+            conn,
+            "INSERT INTO t VALUES (3, struct_pack(3, NULL, 30))",
+            "struct_pack() has 3 values, and type point has 2 fields",
+        );
+    }
+    // The statement that was compiled before the transaction reads the
+    // fields that the type has again.
+    assert_eq!(collect(&mut fields).unwrap(), ["1|1|a", "2|2|b"]);
+
+    // A savepoint gives the fields back in the same way, one level at a
+    // time.
+    run(
+        &conn,
+        &[
+            "BEGIN",
+            "ALTER TYPE point ADD FIELD z INT",
+            "SAVEPOINT one",
+            "ALTER TYPE point DROP FIELD y",
+            "SAVEPOINT two",
+            "ALTER TYPE point RENAME FIELD z TO zz",
+            "ALTER TYPE point ADD FIELD w TEXT",
+            "ROLLBACK TO two",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, z INT)"]
+    );
+    assert_error(&conn, "SELECT p.w FROM t", "w");
+    run(&conn, &["ROLLBACK TO one"]);
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, y TEXT, z INT)"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT p.y, p.z FROM t WHERE id = 1"),
+        ["a|NULL"]
+    );
+    // A field that is added after the rollback takes the position that the
+    // rolled back one had.
+    run(
+        &conn,
+        &[
+            "ALTER TYPE point ADD FIELD v INT",
+            "INSERT INTO t VALUES (3, struct_pack(3, 'c', 30, 300))",
+            "COMMIT",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &other,
+            "SELECT p.x, p.y, p.z, p.v, hex(p) FROM t WHERE id = 3"
+        ),
+        ["3|c|30|300|0501 0F01 02 0363 1E 012C".replace(' ', "")]
+    );
+    assert_eq!(rows(&other, "PRAGMA integrity_check"), ["ok"]);
+}
+
+#[test]
+fn the_fields_are_there_after_the_database_is_opened_again() {
+    let (_dir, path) = temp_db("reopen.db");
+    let path = path.as_str();
+    let point = "CREATE TYPE point AS STRUCT (x INT, DROPPED, label TEXT, z INTEGER)";
+    let before;
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        run(&conn, POINT);
+        before = rows(&conn, BYTES_OF_T);
+        run(
+            &conn,
+            &[
+                "ALTER TYPE point ADD FIELD w TEXT",
+                "ALTER TYPE point ADD FIELD z INT",
+                "ALTER TYPE point DROP FIELD y",
+                "ALTER TYPE point RENAME FIELD w TO label",
+                "ALTER TYPE point ALTER FIELD z TYPE INTEGER",
+                "INSERT INTO t VALUES (3, struct_pack(3, NULL, 'three', 33))",
+            ],
+        );
+        assert_eq!(rows(&conn, TYPE_OF_POINT), [point]);
+        conn.close().unwrap();
+    }
+    let db = open(path);
+    let conn = connect(&db);
+    assert_eq!(rows(&conn, TYPE_OF_POINT), [point]);
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM __turso_internal_types"),
+        ["1"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, hex(p) FROM t WHERE id < 3 ORDER BY id"),
+        before
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, p.x, p.label, p.z FROM t ORDER BY id"),
+        ["1|1|NULL|NULL", "2|2|NULL|NULL", "3|3|three|33"]
+    );
+    assert_error(&conn, "SELECT p.y FROM t", "y");
+    run(
+        &conn,
+        &[
+            "UPDATE t SET p = struct_set(p, 'label', 'one') WHERE id = 1",
+            "ALTER TYPE point ADD FIELD y TEXT",
+        ],
+    );
+    // The new `y` is at a new position. The bytes of the dropped `y` of
+    // row 1 are still in the value, and no name reads them.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT p.x, p.label, p.z, p.y, hex(p) FROM t WHERE id = 1"
+        ),
+        ["1|one|NULL|NULL|04090F13616F6E65"]
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+/// The catalog has one row for a type under the name that CREATE TYPE
+/// stored. The statements find the type when its name is written with quotes
+/// or in another case, and change that row.
+#[test]
+fn a_quoted_type_name_changes_the_row_of_the_type() {
+    let conn = point_conn();
+    run(
+        &conn,
+        &[
+            "ALTER TYPE \"point\" ADD FIELD q1 INT",
+            "ALTER TYPE `point` ADD FIELD q2 INT",
+            "ALTER TYPE \"POINT\" DROP FIELD q1",
+            "ALTER TYPE Point RENAME FIELD q2 TO q3",
+            "ALTER TYPE POINT ALTER FIELD q3 TYPE INTEGER",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, TYPES),
+        ["point|CREATE TYPE point AS STRUCT (x INT, y TEXT, DROPPED, q3 INTEGER)"]
+    );
+    // The parser has no name in brackets or in single quotes here.
+    for sql in [
+        "ALTER TYPE [point] ADD FIELD q5 INT",
+        "ALTER TYPE 'point' DROP FIELD x",
+    ] {
+        assert_error(&conn, sql, "syntax error");
+    }
+}
+
+#[test]
+fn a_statement_in_progress_goes_on_with_the_type_it_was_compiled_with() {
+    let conn = point_conn();
+    let mut reading = conn
+        .prepare("SELECT id, p.x, p.y FROM t ORDER BY id")
+        .unwrap();
+    assert_eq!(next_row(&mut reading).as_deref(), Some("1|1|a"));
+    run(
+        &conn,
+        &[
+            "ALTER TYPE point ADD FIELD z INT",
+            "ALTER TYPE point RENAME FIELD y TO label",
+            "INSERT INTO t VALUES (3, struct_pack(3, 'c', 30))",
+        ],
+    );
+    // The positions of the fields did not change, so the rows that the
+    // statement still reads are right.
+    assert_eq!(next_row(&mut reading).as_deref(), Some("2|2|b"));
+    assert_eq!(next_row(&mut reading).as_deref(), Some("3|3|c"));
+    assert_eq!(next_row(&mut reading), None);
+    // When it starts again, it is compiled again, and `y` is gone.
+    reading.reset().unwrap();
+    assert!(collect(&mut reading).is_err());
+
+    // A statement that was compiled before ADD FIELD writes a value without
+    // the field, which reads NULL.
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (?, struct_pack(?, 'old'))")
+        .unwrap();
+    run(&conn, &["ALTER TYPE point ADD FIELD w INT"]);
+    insert
+        .bind_at(1.try_into().unwrap(), Value::from_i64(4))
+        .unwrap();
+    insert
+        .bind_at(2.try_into().unwrap(), Value::from_i64(40))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT p.x, p.label, p.z, p.w FROM t WHERE id = 4"),
+        ["40|old|NULL|NULL"]
+    );
+    // After DROP FIELD, the same statement would put 'old' at the place of
+    // the dropped field: it is compiled again and refused.
+    run(&conn, &["ALTER TYPE point DROP FIELD label"]);
+    insert.reset().unwrap();
+    insert
+        .bind_at(1.try_into().unwrap(), Value::from_i64(5))
+        .unwrap();
+    insert
+        .bind_at(2.try_into().unwrap(), Value::from_i64(50))
+        .unwrap();
+    let error = insert.run_ignore_rows().unwrap_err().to_string();
+    assert!(error.contains("position of a dropped field"), "{error}");
+}
+
+#[test]
+fn the_changes_work_with_mvcc() {
+    let (_dir, path) = temp_db("mvcc.db");
+    let path = path.as_str();
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        rows(&conn, "PRAGMA journal_mode = 'mvcc'");
+        run(&conn, POINT);
+        let other = connect(&db);
+        run(
+            &conn,
+            &[
+                "ALTER TYPE point ADD FIELD z INT",
+                "INSERT INTO t VALUES (3, struct_pack(3, 'c', 30))",
+                "BEGIN CONCURRENT",
+                "ALTER TYPE point ADD FIELD w INT",
+                "ALTER TYPE point DROP FIELD y",
+                "INSERT INTO t VALUES (4, struct_pack(4, NULL, 40, 400))",
+            ],
+        );
+        assert_eq!(rows(&other, "SELECT count(*) FROM t"), ["3"]);
+        assert_eq!(rows(&other, "SELECT p.y FROM t WHERE id = 3"), ["c"]);
+        run(&conn, &["ROLLBACK"]);
+        assert_eq!(
+            rows(&conn, TYPE_OF_POINT),
+            ["CREATE TYPE point AS STRUCT (x INT, y TEXT, z INT)"]
+        );
+        assert_error(&conn, "SELECT p.w FROM t", "w");
+        run(
+            &conn,
+            &[
+                "BEGIN CONCURRENT",
+                "ALTER TYPE point DROP FIELD y",
+                "ALTER TYPE point ADD FIELD w INT",
+                "ALTER TYPE point RENAME FIELD z TO zz",
+                "INSERT INTO t VALUES (4, struct_pack(4, NULL, 40, 400))",
+                "COMMIT",
+            ],
+        );
+        run(
+            &other,
+            &["INSERT INTO t VALUES (5, struct_pack(5, NULL, 50, 500))"],
+        );
+        assert_error(&other, "SELECT p.y FROM t", "y");
+
+        // Two transactions change the type at the same time: one of them
+        // commits, and the type has the change of that one only.
+        run(
+            &conn,
+            &[
+                "BEGIN CONCURRENT",
+                "ALTER TYPE point ADD FIELD from_conn INT",
+            ],
+        );
+        let second = try_rows(&other, "BEGIN CONCURRENT")
+            .and_then(|_| try_rows(&other, "ALTER TYPE point ADD FIELD from_other INT"))
+            .and_then(|_| try_rows(&other, "COMMIT"));
+        let first = try_rows(&conn, "COMMIT");
+        assert!(
+            first.is_ok() != second.is_ok(),
+            "first: {first:?}, second: {second:?}"
+        );
+        if first.is_err() {
+            let _ = conn.execute("ROLLBACK");
+        }
+        if second.is_err() {
+            let _ = other.execute("ROLLBACK");
+        }
+        let winner = if first.is_ok() {
+            "from_conn"
+        } else {
+            "from_other"
+        };
+        let expected =
+            format!("CREATE TYPE point AS STRUCT (x INT, DROPPED, zz INT, w INT, {winner} INT)");
+        assert_eq!(rows(&conn, TYPE_OF_POINT), [expected.clone()]);
+        assert_eq!(rows(&other, TYPE_OF_POINT), [expected]);
+        assert_eq!(
+            rows(&conn, "SELECT count(*) FROM __turso_internal_types"),
+            ["1"]
+        );
+
+        rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        drop(other);
+        conn.close().unwrap();
+    }
+    let db = open(path);
+    let conn = connect(&db);
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, p.x, p.zz, p.w, hex(p) FROM t ORDER BY id"
+        ),
+        [
+            "1|1|NULL|NULL|03090F61",
+            "2|2|NULL|NULL|03010F0262",
+            "3|3|30|NULL|04010F0103631E",
+            "4|4|40|400|05010001020428 0190".replace(' ', "").as_str(),
+            "5|5|50|500|0501000102053201F4",
+        ]
+    );
+}
+
+/// This process has the schema in memory when another process changes the
+/// type. The first statement that names what the other process made does
+/// not compile against that schema. The connection then reads the schema
+/// again and compiles the statement again.
+#[test]
+fn a_process_that_was_open_before_names_the_changed_fields() {
+    let (_dir, path) = temp_db("open_before.db");
+    let path = path.as_str();
+    let db = open_with(path, multiprocess_opts());
+    let conn = connect(&db);
+    run(&conn, POINT);
+    run(
+        &conn,
+        &["CREATE TABLE w(id INTEGER PRIMARY KEY, p point) STRICT"],
+    );
+    assert_eq!(rows(&conn, FIELDS_OF_T).len(), 2);
+
+    // Each time, the first statement of this process after the change is
+    // the one that names the new field, in each way that names a field.
+    run_in_another_process(path, "ALTER TYPE point ADD FIELD a INT");
+    assert_eq!(rows(&conn, "SELECT p.a FROM t WHERE id = 1"), ["NULL"]);
+
+    run_in_another_process(path, "ALTER TYPE point ADD FIELD b INT");
+    assert_eq!(
+        rows(&conn, "SELECT struct_extract(p, 'b') FROM t WHERE id = 1"),
+        ["NULL"]
+    );
+
+    run_in_another_process(path, "ALTER TYPE point ADD FIELD c INT");
+    run(
+        &conn,
+        &["UPDATE t SET p = struct_set(p, 'c', 3) WHERE id = 1"],
+    );
+
+    run_in_another_process(path, "ALTER TYPE point ADD FIELD d INT");
+    run(
+        &conn,
+        &["INSERT INTO t VALUES (3, struct_pack(3, 'c', 1, 2, 3, 4))"],
+    );
+
+    run_in_another_process(path, "ALTER TYPE point RENAME FIELD d TO dd");
+    assert_eq!(rows(&conn, "SELECT p.dd FROM t WHERE id = 3"), ["4"]);
+
+    // A type that the other process made is the type of a new field.
+    run_in_another_process(path, "CREATE TYPE inner_t AS STRUCT(n INT)");
+    run(&conn, &["ALTER TYPE point ADD FIELD e inner_t"]);
+    run_in_another_process(path, "CREATE TYPE made AS STRUCT(n INT)");
+    run(&conn, &["ALTER TYPE made ADD FIELD m INT"]);
+
+    // This process changes the type when its schema has not the field that
+    // the other process added: the field of the other process stays.
+    run_in_another_process(path, "ALTER TYPE point ADD FIELD f INT");
+    run(&conn, &["ALTER TYPE point ADD FIELD g INT"]);
+    run_in_another_process(path, "ALTER TYPE point DROP FIELD b");
+    run(&conn, &["ALTER TYPE point RENAME FIELD g TO gg"]);
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        [
+            "CREATE TYPE point AS STRUCT (x INT, y TEXT, a INT, DROPPED, c INT, dd INT, \
+             e inner_t, f INT, gg INT)"
+        ]
+    );
+    // A statement of this process that writes each position is compiled
+    // against the type that has the dropped field.
+    run_in_another_process(path, "ALTER TYPE point DROP FIELD a");
+    assert_error(
+        &conn,
+        "INSERT INTO t VALUES (4, struct_pack(4, 'd', 1))",
+        "position of a dropped field",
+    );
+    // A field that the other process dropped is gone for this process.
+    run_in_another_process(path, "ALTER TYPE point DROP FIELD c");
+    assert_error(&conn, "SELECT p.c FROM t", "c");
+    // A name that no process made is still an error.
+    assert_error(&conn, "SELECT p.nosuch FROM t", "nosuch");
+    assert_error(
+        &conn,
+        "SELECT struct_extract(p, 'nosuch') FROM t",
+        "cannot resolve struct field 'nosuch'",
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, p.x, p.dd FROM t ORDER BY id"),
+        ["1|1|NULL", "2|2|NULL", "3|3|4"]
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+/// The types of a connection are the types of its main database. A table of
+/// an attached database or of the temporary database that uses a type of the
+/// main database gets the change with it, and its keys and its stored
+/// expressions refuse a change as the ones of the main database do.
+#[test]
+fn tables_of_other_databases_use_the_types_of_the_main_database() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main.db");
+    let attached = dir.path().join("attached.db");
+    let db = open_with(
+        main.to_str().unwrap(),
+        DatabaseOpts::new().with_attach(true),
+    );
+    let conn = connect(&db);
+    run(&conn, POINT);
+    run(
+        &conn,
+        &[
+            &format!("ATTACH '{}' AS aux", attached.display()),
+            "CREATE TABLE aux.a(id INTEGER PRIMARY KEY, p point) STRICT",
+            "CREATE TEMP TABLE tmp(id INTEGER PRIMARY KEY, p point) STRICT",
+            "INSERT INTO aux.a VALUES (1, struct_pack(1, 'a'))",
+            "INSERT INTO tmp VALUES (1, struct_pack(1, 't'))",
+            "ALTER TYPE point ADD FIELD z INT",
+            "INSERT INTO aux.a VALUES (2, struct_pack(2, 'b', 20))",
+            "UPDATE tmp SET p = struct_set(p, 'z', 10)",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, p.x, p.y, p.z FROM aux.a ORDER BY id"),
+        ["1|1|a|NULL", "2|2|b|20"]
+    );
+    assert_eq!(rows(&conn, "SELECT p.x, p.y, p.z FROM tmp"), ["1|t|10"]);
+
+    // A stored expression of the attached database names the field.
+    run(
+        &conn,
+        &["CREATE INDEX aux.a_y ON a(struct_extract(p, 'y'))"],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point DROP FIELD y",
+        "index a_y depends on it",
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point RENAME FIELD y TO yy",
+        "index a_y depends on it",
+    );
+    run(&conn, &["DROP INDEX aux.a_y"]);
+    // And one of the temporary database.
+    run(
+        &conn,
+        &["CREATE INDEX temp.tmp_y ON tmp(struct_extract(p, 'y'))"],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point DROP FIELD y",
+        "index tmp_y depends on it",
+    );
+    run(&conn, &["DROP INDEX temp.tmp_y"]);
+
+    // A key of the attached database or of the temporary database compares
+    // whole values.
+    run(&conn, &["CREATE TABLE aux.k(p point PRIMARY KEY) STRICT"]);
+    assert_error(
+        &conn,
+        "ALTER TYPE point ADD FIELD w INT",
+        "key column p of table k",
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point DROP FIELD y",
+        "key column p of table k",
+    );
+    run(
+        &conn,
+        &[
+            "DROP TABLE aux.k",
+            "CREATE TEMP TABLE tk(id INTEGER PRIMARY KEY, p point UNIQUE) STRICT",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point ADD FIELD w INT",
+        "key column p of table tk",
+    );
+    run(&conn, &["DROP TABLE tk", "ALTER TYPE point DROP FIELD y"]);
+    assert_eq!(
+        rows(&conn, "SELECT id, p.x, p.z FROM aux.a ORDER BY id"),
+        ["1|1|NULL", "2|2|20"]
+    );
+    // The name of the type has no database before it.
+    assert_error(
+        &conn,
+        "ALTER TYPE aux.point ADD FIELD c TEXT",
+        "syntax error",
+    );
+}
+
+/// The type is the base of a domain, the type of the elements of an array,
+/// a field of a struct and a variant of a union.
+#[test]
+fn what_uses_the_type_gets_the_fields() {
+    let conn = point_conn();
+    run(
+        &conn,
+        &[
+            "CREATE DOMAIN dpoint AS point",
+            "CREATE TYPE outer_t AS STRUCT(n INT, inner_p point)",
+            "CREATE TYPE u AS UNION(a INT, pt point, o outer_t)",
+            "CREATE TABLE w(id INTEGER PRIMARY KEY, d dpoint, ps point[], o outer_t, v u) STRICT",
+            "INSERT INTO w VALUES (1, struct_pack(1, 'd'), ARRAY[struct_pack(1, 'e')], \
+             struct_pack(1, struct_pack(1, 'o')), union_value('pt', struct_pack(1, 'u')))",
+            "INSERT INTO w VALUES (2, NULL, NULL, NULL, union_value('o', struct_pack(2, struct_pack(2, 'uo'))))",
+        ],
+    );
+    let bytes = "SELECT id, hex(d), hex(ps), hex(o), hex(v) FROM w ORDER BY id";
+    let before = rows(&conn, bytes);
+    run(
+        &conn,
+        &[
+            "ALTER TYPE point ADD FIELD z INT",
+            "ALTER TYPE point RENAME FIELD y TO label",
+        ],
+    );
+    assert_eq!(rows(&conn, bytes), before);
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT o.inner_p.label, o.inner_p.z, v.pt.label, v.pt.z, \
+             struct_extract(struct_extract(union_extract(v, 'o'), 'inner_p'), 'label') \
+             FROM w ORDER BY id"
+        ),
+        ["o|NULL|u|NULL|NULL", "NULL|NULL|NULL|NULL|uo"]
+    );
+    run(
+        &conn,
+        &[
+            "UPDATE w SET o = struct_set(o, 'inner_p', struct_set(o.inner_p, 'z', 5)) WHERE id = 1",
+            "UPDATE w SET v = union_value('pt', struct_set(v.pt, 'z', 6)) WHERE id = 1",
+            "UPDATE w SET v = union_value('o', struct_set(union_extract(v, 'o'), 'inner_p', \
+             struct_set(struct_extract(union_extract(v, 'o'), 'inner_p'), 'z', 7))) WHERE id = 2",
+            "INSERT INTO w VALUES (3, struct_pack(3, 'd', 30), ARRAY[struct_pack(3, 'e', 31)], NULL, NULL)",
+            "ALTER TYPE point DROP FIELD label",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, o.inner_p.z, v.pt.z, \
+             struct_extract(struct_extract(union_extract(v, 'o'), 'inner_p'), 'z') \
+             FROM w ORDER BY id"
+        ),
+        ["1|5|6|NULL", "2|NULL|NULL|7", "3|NULL|NULL|NULL"]
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
 }
