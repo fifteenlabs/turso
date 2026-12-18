@@ -1492,13 +1492,7 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_LP);
         let mut fields = Vec::new();
         loop {
-            // Parse field name (use parse_nm to handle keywords-as-identifiers)
-            let name = self.parse_nm()?;
-            // Parse field type (recursive — allows nested STRUCT/UNION)
-            let field_type = self.parse_type()?.ok_or_else(|| {
-                Error::ParseError("expected type after field name in STRUCT/UNION".to_owned())
-            })?;
-            fields.push(TypeField { name, field_type });
+            fields.push(self.parse_type_field("expected type after field name in STRUCT/UNION")?);
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
                     eat_assert!(self, TK_COMMA);
@@ -1508,6 +1502,17 @@ impl<'a> Parser<'a> {
         }
         eat_expect!(self, TK_RP);
         Ok(fields)
+    }
+
+    /// Parses `name type`. `missing_type` is the error for a name alone.
+    fn parse_type_field(&mut self, missing_type: &str) -> Result<TypeField> {
+        // Parse field name (use parse_nm to handle keywords-as-identifiers)
+        let name = self.parse_nm()?;
+        // Parse field type (recursive — allows nested STRUCT/UNION)
+        let field_type = self
+            .parse_type()?
+            .ok_or_else(|| Error::ParseError(missing_type.to_owned()))?;
+        Ok(TypeField { name, field_type })
     }
 
     /// SQLite understands these operators, listed in precedence1 order
@@ -4696,12 +4701,9 @@ impl<'a> Parser<'a> {
     /// The variant is written as a variant of `CREATE TYPE ... AS UNION` is.
     fn parse_add_variant(&mut self) -> Result<AlterTypeBody> {
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.parse_nm()?;
-        let field_type = self.parse_type()?.ok_or_else(|| {
-            Error::ParseError("expected type after variant name in ADD VARIANT".to_owned())
-        })?;
+        let variant = self.parse_type_field("expected type after variant name in ADD VARIANT")?;
         Ok(AlterTypeBody::AddVariant {
-            variant: TypeField { name, field_type },
+            variant,
             if_not_exists,
         })
     }
