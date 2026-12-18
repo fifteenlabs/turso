@@ -3703,7 +3703,8 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
 /// Translates `ALTER TYPE ... ADD VALUE` and `ALTER TYPE ... RENAME VALUE`.
 /// The rows that hold a label store its id, so they do not change: the
 /// statement stores the type again, with the new labels, and the schema of
-/// the connection takes the new type.
+/// the connection takes the new type. `ALTER TYPE ... ADD VARIANT` is
+/// [translate_add_union_variant].
 pub fn translate_alter_type(
     type_name: &str,
     body: &ast::AlterTypeBody,
@@ -3718,6 +3719,21 @@ pub fn translate_alter_type(
     };
     if type_def.is_builtin {
         bail_parse_error!("cannot alter built-in type: {shown}");
+    }
+    if let ast::AlterTypeBody::AddVariant {
+        variant,
+        if_not_exists,
+    } = body
+    {
+        return translate_add_union_variant(
+            &normalized_name,
+            type_def,
+            variant,
+            *if_not_exists,
+            resolver,
+            connection,
+            program,
+        );
     }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
         bail_parse_error!("type {shown} is not an enum");
@@ -3789,6 +3805,200 @@ pub fn translate_alter_type(
 
     emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
     emit_schema_cookie(resolver, program);
+    Ok(())
+}
+
+/// The most variants a union type has. A stored value holds the position of
+/// its variant in one byte (see `TypeDef::from_create_type`).
+const MAX_UNION_VARIANTS: usize = 256;
+
+/// Translates `ALTER TYPE ... ADD VARIANT`. A value of a union type stores
+/// the position of its variant, and the new variant gets the position after
+/// the last one, so no stored value changes: the statement stores the type
+/// again, with the new variant, and the schema of the connection takes the
+/// new type. No table and no index is written.
+fn translate_add_union_variant(
+    normalized_name: &str,
+    type_def: &TypeDef,
+    variant: &ast::TypeField,
+    if_not_exists: bool,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    program: &mut ProgramBuilder,
+) -> Result<()> {
+    let shown = display_name_of_key(normalized_name);
+    let Some(union_def) = type_def.union_def() else {
+        let kind = if type_def.is_domain {
+            "a domain"
+        } else if type_def.is_struct() {
+            "a struct"
+        } else if type_def.enum_values().is_some() {
+            "an enum"
+        } else {
+            "a type that is not a union"
+        };
+        bail_parse_error!("cannot add a variant to type {shown}: it is {kind}, not a union");
+    };
+    let variant_name = variant.name.as_str();
+    // The name of a variant is compared without its quotes: the type keeps
+    // the quotes that the stored statement needs, and `"a b"` and `a` are
+    // then looked up as they are stored.
+    let is_same_name = |stored: &str| dequote(stored).eq_ignore_ascii_case(variant_name);
+    if union_def
+        .variants
+        .iter()
+        .any(|stored| is_same_name(&stored.tag_name))
+    {
+        if if_not_exists {
+            return Ok(());
+        }
+        bail_parse_error!("variant {variant_name} of type {shown} already exists");
+    }
+    if union_def.variants.len() >= MAX_UNION_VARIANTS {
+        bail_parse_error!(
+            "UNION type cannot have more than {MAX_UNION_VARIANTS} variants: type {shown} has {}",
+            union_def.variants.len()
+        );
+    }
+    check_new_variant_type(normalized_name, &shown, variant, resolver)?;
+
+    let sql = union_sql_with_variant(type_def, variant, resolver)?;
+
+    let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+    emit_type_definition(
+        program,
+        &cmd_context,
+        normalized_name,
+        TypeText::Literal(sql),
+        true,
+    )?;
+    emit_schema_cookie(resolver, program);
+    Ok(())
+}
+
+/// The stored statement of the union type `type_def` with `variant` after
+/// its variants. The text of the variants it has does not change: writing
+/// them again from the syntax tree could change how a name is quoted.
+fn union_sql_with_variant(
+    type_def: &TypeDef,
+    variant: &ast::TypeField,
+    resolver: &Resolver,
+) -> Result<String> {
+    use crate::util::quote_identifier as quote_ident;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let variants_of = |sql: &str| -> Result<Option<Vec<ast::TypeField>>> {
+        Ok(match crate::dialect::parse_statement(dialect, sql)? {
+            Some(ast::Cmd::Stmt(ast::Stmt::CreateType {
+                body: ast::CreateTypeBody::Union(fields),
+                ..
+            })) => Some(fields),
+            _ => None,
+        })
+    };
+    let malformed = || {
+        LimboError::InternalError(format!(
+            "the stored statement of union type {} is not CREATE TYPE ... AS UNION(...): {}",
+            type_def.display_name(),
+            type_def.sql
+        ))
+    };
+    let stored = type_def.sql.trim_end();
+    let before_close = stored.strip_suffix(')').ok_or_else(malformed)?;
+    let mut expected = variants_of(stored)?.ok_or_else(malformed)?;
+    // As `build_create_type_sql` writes a variant, but with the quotes of
+    // the type name removed first, so that they are not written two times.
+    let variant_type = column_declared_type(&variant.field_type.name);
+    let sql = format!(
+        "{before_close}, {} {})",
+        quote_ident(variant.name.as_str()),
+        quote_ident(&variant_type)
+    );
+    expected.push(ast::TypeField {
+        name: variant.name.clone(),
+        field_type: ast::Type {
+            name: variant_type,
+            size: None,
+            array_dimensions: 0,
+        },
+    });
+    let written = variants_of(&sql)?.ok_or_else(malformed)?;
+    let same = written.len() == expected.len()
+        && written.iter().zip(&expected).all(|(a, b)| {
+            a.name.as_str() == b.name.as_str()
+                && column_declared_type(&a.field_type.name)
+                    == column_declared_type(&b.field_type.name)
+        });
+    if !same {
+        return Err(LimboError::InternalError(format!(
+            "the statement of union type {} with variant {} does not read back as written: {sql}",
+            type_def.display_name(),
+            variant.name.as_str()
+        )));
+    }
+    Ok(sql)
+}
+
+/// Checks the type of a variant that `ALTER TYPE ... ADD VARIANT` adds to the
+/// union type with the key `union_key`. The type must exist, and it must not
+/// hold a value of the union type itself, which no value could end.
+fn check_new_variant_type(
+    union_key: &str,
+    shown: &str,
+    variant: &ast::TypeField,
+    resolver: &Resolver,
+) -> Result<()> {
+    let variant_name = variant.name.as_str();
+    let written = &variant.field_type;
+    // CREATE TYPE stores only the name of the type of a variant. A size or
+    // an array would be lost without an error.
+    if written.size.is_some() {
+        bail_parse_error!(
+            "the type of variant {variant_name} cannot have parameters: {}",
+            written.name
+        );
+    }
+    if written.is_array() {
+        bail_parse_error!(
+            "the type of variant {variant_name} cannot be an array: {}",
+            written.name
+        );
+    }
+    let schema = resolver.schema();
+    let registry_key = type_registry_key(union_key);
+    let written_name = column_declared_type(&written.name);
+    let mut pending = vec![type_registry_key(&written_name)];
+    let mut seen = std::collections::HashSet::new();
+    let mut is_written_type = true;
+    while let Some(key) = pending.pop() {
+        if key == registry_key {
+            bail_parse_error!(
+                "the type of variant {variant_name} cannot hold a value of type {shown} itself: {}",
+                written.name
+            );
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(named) = schema.type_registry().get(&key) else {
+            if is_written_type && !crate::util::is_builtin_strict_type(&written_name) {
+                bail_parse_error!(
+                    "unknown datatype for variant {variant_name} of type {shown}: \"{written_name}\""
+                );
+            }
+            is_written_type = false;
+            continue;
+        };
+        is_written_type = false;
+        match &named.kind {
+            TypeDefKind::Struct(StructDef { fields }) => {
+                pending.extend(fields.iter().map(|f| type_registry_key(&f.type_name)));
+            }
+            TypeDefKind::Union(UnionDef { variants, .. }) => {
+                pending.extend(variants.iter().map(|v| type_registry_key(&v.type_name)));
+            }
+            TypeDefKind::Custom { base, .. } => pending.push(type_registry_key(base)),
+        }
+    }
     Ok(())
 }
 
