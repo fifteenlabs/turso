@@ -1052,7 +1052,14 @@ impl TursoDatabase {
                     let opts = state.opts.expect("opts must be initialized in Init phase");
                     let open_flags = state.open_flags;
 
-                    let options = OpenOptions::new(Arc::new(SqliteDialect))
+                    // The custom types flag selects the dialect that has
+                    // them. The SQLite dialect refuses the flag.
+                    let dialect: Arc<dyn turso_core::Dialect> = if opts.enable_custom_types {
+                        Arc::new(turso_fifteen::FifteenDialect)
+                    } else {
+                        Arc::new(SqliteDialect)
+                    };
+                    let options = OpenOptions::new(dialect)
                         .storage(db_file)
                         .flags(open_flags)
                         .db_opts(opts)
