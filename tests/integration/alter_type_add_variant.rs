@@ -433,6 +433,70 @@ fn a_quoted_type_name_changes_the_row_of_the_type() {
     run(&conn, &["INSERT INTO t VALUES (4, union_value('q1', 1))"]);
 }
 
+/// DROP TYPE finds the type when its name is written with quotes or in
+/// another case, and it must then remove the row of the type. A row that
+/// stays brings the type back when the database is opened again.
+#[test]
+fn drop_type_with_a_quoted_name_removes_the_row_of_the_type() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dropped.db");
+    let path = path.to_str().unwrap();
+    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        run(
+            &conn,
+            &[
+                "CREATE TYPE payload AS UNION(n INT, s TEXT)",
+                "CREATE TYPE Mood AS ENUM ('sad', 'ok')",
+                "CREATE TYPE point AS STRUCT(x INT, y INT)",
+                "CREATE DOMAIN positive AS integer CHECK (value > 0)",
+                "DROP TYPE \"PAYLOAD\"",
+                "DROP TYPE `mood`",
+                "DROP TYPE \"point\"",
+                "DROP DOMAIN \"Positive\"",
+            ],
+        );
+        assert_eq!(rows(&conn, types), Vec::<String>::new());
+        conn.close().unwrap();
+    }
+    // A type that was dropped does not come back.
+    let db = open(path);
+    let conn = connect(&db);
+    assert_eq!(rows(&conn, types), Vec::<String>::new());
+    run(&conn, &["CREATE TYPE payload AS UNION(z INT)"]);
+    assert_eq!(
+        rows(&conn, types),
+        ["payload|CREATE TYPE payload AS UNION(z INT)"]
+    );
+}
+
+/// CREATE TYPE stores a quoted name with a second pair of quotes, so the
+/// type `"my u"` has the name `"my u"` with the quotes in it. ALTER TYPE
+/// and DROP TYPE find it by this name, as they did before ADD VARIANT.
+#[test]
+fn a_type_that_was_created_with_a_quoted_name_has_the_quotes_in_its_name() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    let types = "SELECT name, sql FROM __turso_internal_types";
+    run(&conn, &["CREATE TYPE \"my u\" AS UNION(a INT)"]);
+    for sql in [
+        "ALTER TYPE \"my u\" ADD VARIANT b INT",
+        "DROP TYPE \"my u\"",
+    ] {
+        let error = error_of(&conn, sql);
+        assert!(error.contains("my u"), "{sql}: {error}");
+    }
+    run(&conn, &["ALTER TYPE \"\"\"my u\"\"\" ADD VARIANT b INT"]);
+    assert_eq!(
+        rows(&conn, types),
+        ["\"my u\"|CREATE TYPE \"\"\"my u\"\"\" AS UNION(a INT, b INT)"]
+    );
+    run(&conn, &["DROP TYPE \"\"\"my u\"\"\""]);
+    assert_eq!(rows(&conn, types), Vec::<String>::new());
+}
+
 #[test]
 fn sqlite_dialect_refuses_add_variant() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());

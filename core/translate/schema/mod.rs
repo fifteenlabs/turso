@@ -4077,13 +4077,12 @@ pub fn translate_drop_type(
         bail_parse_error!("cannot drop type {shown}: type {name} depends on it");
     }
 
+    let row_name = type_row_name(type_def, resolver);
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
-        &CatalogCmd::DropType(DropType {
-            name: &normalized_name,
-        }),
+        &CatalogCmd::DropType(DropType { name: &row_name }),
     )?;
 
     // Remove from in-memory schema
