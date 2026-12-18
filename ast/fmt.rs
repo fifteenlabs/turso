@@ -859,6 +859,20 @@ impl WriteSql for Stmt {
                         s.keyword("TO")?;
                         s.text(&quote(to))?;
                     }
+                    AlterTypeBody::AddVariant {
+                        variant,
+                        if_not_exists,
+                    } => {
+                        s.keyword("ADD")?;
+                        s.text("VARIANT")?;
+                        if *if_not_exists {
+                            s.keyword("IF")?;
+                            s.keyword("NOT")?;
+                            s.keyword("EXISTS")?;
+                        }
+                        variant.name.write_sql(s, context)?;
+                        variant.field_type.write_sql(s, context)?;
+                    }
                 }
                 Ok(())
             }

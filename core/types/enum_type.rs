@@ -130,6 +130,11 @@ pub fn alter_enum_values(
             }
             altered[at].label.clone_from(to);
         }
+        ast::AlterTypeBody::AddVariant { .. } => {
+            return Err(LimboError::ParseError(
+                "an enum type has labels, not variants: use ADD VALUE".to_string(),
+            ));
+        }
     }
     Ok(Some(AlteredEnum {
         values: altered,

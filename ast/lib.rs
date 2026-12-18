@@ -2113,7 +2113,7 @@ pub enum CreateTypeBody {
     },
 }
 
-/// What `ALTER TYPE` changes in an enum type.
+/// What `ALTER TYPE` changes in an enum type or a union type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AlterTypeBody {
@@ -2126,6 +2126,13 @@ pub enum AlterTypeBody {
     },
     /// `RENAME VALUE 'from' TO 'to'`
     RenameValue { from: String, to: String },
+    /// `ADD VARIANT [IF NOT EXISTS] name type`, for a union type. The
+    /// variant is the last one: a stored value holds the position of its
+    /// variant, so a variant can only be added after the others.
+    AddVariant {
+        variant: TypeField,
+        if_not_exists: bool,
+    },
 }
 
 /// Where `ALTER TYPE ... ADD VALUE` puts the new label, next to an

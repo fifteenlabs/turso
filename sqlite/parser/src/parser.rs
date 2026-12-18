@@ -4634,16 +4634,26 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `ALTER TYPE name ADD VALUE ...` or `ALTER TYPE name RENAME VALUE
-    /// ...`, after ALTER.
+    /// Parses `ALTER TYPE name ADD VALUE ...`, `ALTER TYPE name RENAME VALUE
+    /// ...` or `ALTER TYPE name ADD VARIANT ...`, after ALTER.
     fn parse_alter_type(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_TYPE);
         let name_tok = eat_expect!(self, TK_ID);
         let type_name = from_bytes(name_tok.as_bytes());
         let tok = eat_expect!(self, TK_ADD, TK_RENAME);
         let value = eat_expect!(self, TK_ID);
+        if tok.token_type == TK_ADD
+            && from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VARIANT")
+        {
+            let body = self.parse_add_variant()?;
+            return Ok(Stmt::AlterType { type_name, body });
+        }
         if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
-            return Err(Error::ParseError("expected VALUE".to_owned()));
+            return Err(Error::ParseError(if tok.token_type == TK_ADD {
+                "expected VALUE or VARIANT".to_owned()
+            } else {
+                "expected VALUE".to_owned()
+            }));
         }
         let label = |parser: &mut Self| -> Result<String> {
             let tok = eat_expect!(parser, TK_STRING);
@@ -4680,6 +4690,20 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(Stmt::AlterType { type_name, body })
+    }
+
+    /// Parses `[IF NOT EXISTS] name type`, after `ALTER TYPE name ADD VARIANT`.
+    /// The variant is written as a variant of `CREATE TYPE ... AS UNION` is.
+    fn parse_add_variant(&mut self) -> Result<AlterTypeBody> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_nm()?;
+        let field_type = self.parse_type()?.ok_or_else(|| {
+            Error::ParseError("expected type after variant name in ADD VARIANT".to_owned())
+        })?;
+        Ok(AlterTypeBody::AddVariant {
+            variant: TypeField { name, field_type },
+            if_not_exists,
+        })
     }
 
     fn parse_alter(&mut self) -> Result<Stmt> {
@@ -13789,6 +13813,100 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(cmd, again, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_alter_type_add_variant() {
+        let field = |name: &str, ty: &str| TypeField {
+            name: Name::from_string(name),
+            field_type: Type {
+                name: ty.to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
+        };
+        for (sql, variant, if_not_exists) in [
+            (
+                "ALTER TYPE payload ADD VARIANT b BLOB",
+                field("b", "BLOB"),
+                false,
+            ),
+            (
+                "alter type payload add variant if not exists google_contact google_contact_id",
+                field("google_contact", "google_contact_id"),
+                true,
+            ),
+            (
+                "ALTER TYPE payload ADD VARIANT \"a b\" \"my type\"",
+                field("\"a b\"", "\"my type\""),
+                false,
+            ),
+            // A keyword is a name of a variant, as in CREATE TYPE.
+            (
+                "ALTER TYPE payload ADD VARIANT key INT",
+                field("key", "INT"),
+                false,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
+                panic!("expected AlterType for {sql}");
+            };
+            assert_eq!(type_name, "payload");
+            assert_eq!(
+                *body,
+                AlterTypeBody::AddVariant {
+                    variant,
+                    if_not_exists
+                },
+                "{sql}"
+            );
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+        // The variant is written as in CREATE TYPE ... AS UNION, so the
+        // parser reads a size and an array. The translation refuses them.
+        let cmd = Parser::new(b"ALTER TYPE payload ADD VARIANT v VARCHAR(3)[]")
+            .next()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::AlterType {
+            body: AlterTypeBody::AddVariant { variant, .. },
+            ..
+        }) = &cmd
+        else {
+            panic!("expected AddVariant");
+        };
+        assert!(variant.field_type.size.is_some());
+        assert_eq!(variant.field_type.array_dimensions, 1);
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_alter_type_add_variant_rejects_other_forms() {
+        for sql in [
+            "ALTER TYPE payload ADD VARIANT",
+            "ALTER TYPE payload ADD VARIANT b",
+            "ALTER TYPE payload ADD VARIANT b BLOB, c TEXT",
+            "ALTER TYPE payload ADD VARIANT (b BLOB)",
+            "ALTER TYPE payload ADD VARIANT IF EXISTS b BLOB",
+            "ALTER TYPE payload ADD VARIANTS b BLOB",
+            "ALTER TYPE payload DROP VARIANT b",
+            "ALTER TYPE payload RENAME VARIANT b TO c",
+            "ALTER TYPE payload ADD COLUMN b BLOB",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
         }
     }
 
