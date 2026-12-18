@@ -3663,6 +3663,10 @@ pub(super) fn resolve_struct_from_expr(
             is_rowid_alias: _is_rowid_alias,
         } => resolve_typedef_from_column(expr, referenced_tables, resolver)
             .filter(|td| td.is_struct()),
+        // `(expr)` is the value of `expr`.
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            resolve_struct_from_expr(&exprs[0], referenced_tables, resolver)
+        }
         ast::Expr::FunctionCall {
             name,
             args,

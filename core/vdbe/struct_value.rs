@@ -5,8 +5,13 @@ use crate::storage::sqlite3_ondisk::{read_varint, varint_len, write_varint_to_ve
 use crate::types::{get_serial_type_size, ImmutableRecord};
 use crate::{LimboError, Result, Value};
 
+/// The error of a value that is not a record. It does not say that the
+/// database file is damaged: the file can be sound when a client bound these
+/// bytes for the column.
 fn corrupt(what: &str) -> LimboError {
-    LimboError::Corrupt(format!("struct value: {what}"))
+    LimboError::InvalidArgument(format!(
+        "struct_set(): the value is not a stored value of a struct type: {what}"
+    ))
 }
 
 /// `record` with `value` at the position `field_index`. The other values
@@ -18,7 +23,8 @@ fn corrupt(what: &str) -> LimboError {
 /// that a client binds for a column of a struct type, so they can be
 /// anything.
 pub(super) fn set_field(record: &[u8], field_index: usize, value: &Value) -> Result<Vec<u8>> {
-    let (header_size, header_start) = read_varint(record)?;
+    let (header_size, header_start) =
+        read_varint(record).map_err(|_| corrupt("it does not start with the size of a header"))?;
     let header_size =
         usize::try_from(header_size).map_err(|_| corrupt("the header is too large"))?;
     // The size of the header counts the bytes of the size itself.
@@ -33,8 +39,10 @@ pub(super) fn set_field(record: &[u8], field_index: usize, value: &Value) -> Res
     let mut values: Vec<(&[u8], &[u8])> = Vec::new();
     let mut data_offset = 0usize;
     while !header.is_empty() {
-        let (serial_type, serial_len) = read_varint(header)?;
-        let size = get_serial_type_size(serial_type)?;
+        let (serial_type, serial_len) =
+            read_varint(header).map_err(|_| corrupt("the header ends inside a serial type"))?;
+        let size = get_serial_type_size(serial_type)
+            .map_err(|_| corrupt("the header has a serial type that no value has"))?;
         let data_end = data_offset
             .checked_add(size)
             .filter(|end| *end <= data.len())
