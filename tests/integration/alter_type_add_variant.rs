@@ -1090,6 +1090,9 @@ fn a_process_that_was_open_before_names_the_new_variant() {
     run(&conn, &["ALTER TYPE payload ADD VARIANT pt point"]);
     run_in_another_process(path, "CREATE TYPE third AS UNION(a INT)");
     run(&conn, &["ALTER TYPE third ADD VARIANT b TEXT"]);
+    // DROP TYPE finds a type that the other process made.
+    run_in_another_process(path, "CREATE TYPE fourth AS UNION(a INT)");
+    run(&conn, &["DROP TYPE fourth"]);
 
     // This process adds a variant when its schema has not the variant that
     // the other process added: the variant of the other process stays.

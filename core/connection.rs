@@ -1239,8 +1239,11 @@ impl Connection {
         self: &Arc<Connection>,
         err: &LimboError,
     ) -> Result<bool> {
-        let LimboError::ParseError(msg) = err else {
-            return Ok(false);
+        let msg = match err {
+            LimboError::ParseError(msg) => msg.as_str(),
+            // DROP TYPE of a type that another process made.
+            LimboError::UndefinedObject { .. } => "no such type: ",
+            _ => return Ok(false),
         };
         // Another process can also have added a variant to a union type
         // (ALTER TYPE ... ADD VARIANT), or made the type that a new variant
