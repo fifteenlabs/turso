@@ -72,8 +72,8 @@ async fn database_of_the_old_base_gains_a_variant() {
         )
         .await,
         [
-            "CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)",
-            "CREATE TYPE social_id AS UNION(telegram telegram_id, slack TEXT, phone BIGINT, \
+            "CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB)",
+            "CREATE TYPE social_id AS UNION (telegram telegram_id, slack TEXT, phone BIGINT, \
              google_contact google_contact_id)",
         ]
     );

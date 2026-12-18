@@ -185,7 +185,7 @@ fn add_variant_takes_the_next_position_and_keeps_the_stored_values() {
     );
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, r real)"]
+        ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB, r real)"]
     );
     assert_eq!(rows(&conn, ROWS_OF_T), before);
 
@@ -384,7 +384,7 @@ fn if_not_exists_adds_only_a_name_that_the_type_does_not_have() {
     );
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+        ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB)"]
     );
     // The type must still be a union, and the new type must still exist.
     let error = error_of(&conn, "ALTER TYPE nosuch ADD VARIANT IF NOT EXISTS n INT");
@@ -396,11 +396,11 @@ fn if_not_exists_adds_only_a_name_that_the_type_does_not_have() {
     assert!(error.contains("unknown datatype"), "{error}");
 }
 
-/// The statement adds its text to the stored statement of the type. The
-/// text of the variants that the type had is not written again, so a name
-/// that CREATE TYPE stored with quotes keeps the text that it has.
+/// The statement writes the stored statement of the type again from its
+/// syntax tree. A name that CREATE TYPE stored with quotes keeps them, so
+/// the variants that the type had keep their names.
 #[test]
-fn add_variant_keeps_the_stored_text_of_the_type() {
+fn add_variant_keeps_the_stored_names_of_the_variants() {
     let conn = memory_conn();
     run(
         &conn,
@@ -418,7 +418,7 @@ fn add_variant_keeps_the_stored_text_of_the_type() {
             "INSERT INTO t VALUES (5, union_value('mixed', 'm'))",
         ],
     );
-    let stored = "CREATE TYPE u AS UNION(a INT, \"b c\" TEXT, \"key\" BLOB, p \"\"\"point\"\"\", \
+    let stored = "CREATE TYPE u AS UNION (a INT, \"b c\" TEXT, \"key\" BLOB, p \"\"\"point\"\"\", \
                   d INT, quoted point, Mixed TEXT)";
     assert_eq!(
         rows(
@@ -525,7 +525,7 @@ fn a_quoted_type_name_changes_the_row_of_the_type() {
     let (_dir, path) = temp_db("quoted.db");
     let path = path.as_str();
     let payload =
-        "payload|CREATE TYPE payload AS UNION(n INT, s TEXT, q1 INT, q2 INT, q3 INT, q4 INT)";
+        "payload|CREATE TYPE payload AS UNION (n INT, s TEXT, q1 INT, q2 INT, q3 INT, q4 INT)";
     {
         let db = open(path);
         let conn = connect(&db);
@@ -630,7 +630,7 @@ fn a_type_that_was_created_with_a_quoted_name_has_the_quotes_in_its_name() {
     run(&conn, &["ALTER TYPE \"\"\"my u\"\"\" ADD VARIANT b INT"]);
     assert_eq!(
         rows(&conn, TYPES),
-        ["\"my u\"|CREATE TYPE \"\"\"my u\"\"\" AS UNION(a INT, b INT)"]
+        ["\"my u\"|CREATE TYPE \"\"\"my u\"\"\" AS UNION (a INT, b INT)"]
     );
     run(&conn, &["DROP TYPE \"\"\"my u\"\"\""]);
     assert_eq!(rows(&conn, TYPES), Vec::<String>::new());
@@ -791,7 +791,7 @@ fn rollback_removes_the_variant() {
     tags.reset().unwrap();
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+        ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB)"]
     );
     // The other connection does not see a change that is not committed.
     assert_eq!(rows(&other, ROWS_OF_T), before);
@@ -879,7 +879,7 @@ fn the_variant_is_there_after_the_database_is_opened_again() {
     assert_eq!(rows(&conn, ROWS_OF_T), expected);
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+        ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB)"]
     );
     run(
         &conn,
@@ -921,7 +921,7 @@ fn add_variant_works_with_mvcc() {
         run(&conn, &["ROLLBACK"]);
         assert_eq!(
             rows(&conn, TYPE_OF_PAYLOAD),
-            ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+            ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB)"]
         );
         let error = error_of(&conn, "INSERT INTO t VALUES (4, union_value('c', 'x'))");
         assert!(error.contains("unknown variant 'c'"), "{error}");
@@ -1038,7 +1038,7 @@ fn another_process_reads_and_adds_a_variant() {
     assert_eq!(rows(&conn, tags_sql), expected);
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, c TEXT)"]
+        ["CREATE TYPE payload AS UNION (n INT, s TEXT, b BLOB, c TEXT)"]
     );
     run(&conn, &["INSERT INTO t VALUES (6, union_value('c', 'z'))"]);
     assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
@@ -1098,7 +1098,7 @@ fn a_process_that_was_open_before_names_the_new_variant() {
     assert_eq!(
         rows(&conn, TYPE_OF_PAYLOAD),
         [
-            "CREATE TYPE payload AS UNION(n INT, s TEXT, c TEXT, d INT, e INT, pt point, f INT, \
+            "CREATE TYPE payload AS UNION (n INT, s TEXT, c TEXT, d INT, e INT, pt point, f INT, \
           g INT)"
         ]
     );

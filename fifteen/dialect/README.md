@@ -92,6 +92,10 @@ table of types (`__turso_internal_types`) and the schema cookie. It reads
 and writes no page of a table that uses the type or of an index of such a
 table, so its time does not depend on the number of rows.
 
+The row of the type holds the statement of the type, written again with the
+new variant. It then reads `AS UNION (...)`, with a space, where `CREATE
+TYPE` stores `AS UNION(...)`. The names and the types in it are the same.
+
 This is also why a variant can only be added after the others. There is no
 statement that removes a variant, renames one, changes the type of one or
 puts one before another. Each of them would change the meaning of stored

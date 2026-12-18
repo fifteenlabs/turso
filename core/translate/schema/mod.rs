@@ -3875,9 +3875,8 @@ fn translate_add_union_variant(
 }
 
 /// The stored statement of the union type `type_def` with `variant` after
-/// its variants. The text of the variants it has does not change: writing
-/// them again from the syntax tree could change how a name is quoted.
-/// Fails when the name of the new variant is one that is stored with quotes.
+/// its variants. Fails when the name of the new variant is one that is
+/// stored with quotes.
 fn union_sql_with_variant(
     type_def: &TypeDef,
     variant: &ast::TypeField,
@@ -3885,69 +3884,49 @@ fn union_sql_with_variant(
 ) -> Result<String> {
     use crate::util::quote_identifier as quote_ident;
     let dialect = resolver.catalog.dialect.as_ref();
-    let variants_of = |sql: &str| -> Result<Option<Vec<ast::TypeField>>> {
-        Ok(match crate::dialect::parse_statement(dialect, sql)? {
-            Some(ast::Cmd::Stmt(ast::Stmt::CreateType {
-                body: ast::CreateTypeBody::Union(fields),
-                ..
-            })) => Some(fields),
-            _ => None,
-        })
-    };
-    let malformed = || {
-        LimboError::InternalError(format!(
+    let Some(ast::Cmd::Stmt(
+        mut stmt @ ast::Stmt::CreateType {
+            body: ast::CreateTypeBody::Union(_),
+            ..
+        },
+    )) = crate::dialect::parse_statement(dialect, &type_def.sql)?
+    else {
+        return Err(LimboError::InternalError(format!(
             "the stored statement of union type {} is not CREATE TYPE ... AS UNION(...): {}",
             type_def.display_name(),
             type_def.sql
-        ))
-    };
-    let stored = type_def.sql.trim_end();
-    let before_close = stored.strip_suffix(')').ok_or_else(malformed)?;
-    let expected = variants_of(stored)?.ok_or_else(malformed)?;
-    // The variant is written as `build_create_type_sql` writes one, but with
-    // the quotes of the type name removed first, so that they are not
-    // written two times.
-    let variant_name = variant.name.as_str();
-    let variant_type = column_declared_type(&variant.field_type.name);
-    let sql = format!(
-        "{before_close}, {} {})",
-        quote_ident(variant_name),
-        quote_ident(&variant_type)
-    );
-    let written = variants_of(&sql)?.ok_or_else(malformed)?;
-    let reads_back = written.len() == expected.len() + 1
-        && written.iter().zip(&expected).all(|(written, stored)| {
-            written.name == stored.name && written.field_type == stored.field_type
-        })
-        && written.last().is_some_and(|last| {
-            last.name.as_str() == variant_name
-                && column_declared_type(&last.field_type.name) == variant_type
-        });
-    if !reads_back {
-        return Err(LimboError::InternalError(format!(
-            "the statement of union type {} with variant {variant_name} does not read back as \
-             written: {sql}",
-            type_def.display_name(),
         )));
-    }
+    };
     // The schema names a variant as its name is written in the stored
-    // statement (see `TypeDef::from_create_type`). A name that is written
-    // with quotes there, as a keyword is, keeps them: the variant `key` has
-    // the name `"key"`, `union_tag()` returns it with the quotes and
-    // `union_value('key', ...)` does not find it. CREATE TYPE makes such
-    // variants. A variant cannot be renamed or dropped, so this statement
-    // does not make one more.
-    if written
-        .last()
-        .is_some_and(|last| last.name.to_string() != variant_name)
-    {
+    // statement (see `TypeDef::from_create_type`), so a name that is written
+    // with quotes there, as a keyword is, keeps them: `union_tag()` returns
+    // `"key"` and `union_value('key', ...)` does not find it. CREATE TYPE
+    // makes such variants. A variant cannot be renamed or dropped, so this
+    // statement does not make one more.
+    let variant_name = variant.name.as_str();
+    let name = ast::Name::exact_str(variant_name);
+    if name.to_string() != variant_name {
         bail_parse_error!(
             "cannot add variant \"{variant_name}\" to type {}: the name is a keyword or needs \
              quotes, and the variant would have the quotes in its name",
             type_def.display_name()
         );
     }
-    Ok(sql)
+    // The type is written as `build_create_type_sql` writes one: a name that
+    // the statement has in quotes must not get a second pair.
+    let field_type = ast::Type {
+        name: quote_ident(&column_declared_type(&variant.field_type.name)),
+        size: None,
+        array_dimensions: 0,
+    };
+    if let ast::Stmt::CreateType {
+        body: ast::CreateTypeBody::Union(fields),
+        ..
+    } = &mut stmt
+    {
+        fields.push(ast::TypeField { name, field_type });
+    }
+    Ok(stmt.to_string())
 }
 
 /// Checks the type of a variant that `ALTER TYPE ... ADD VARIANT` adds to the
