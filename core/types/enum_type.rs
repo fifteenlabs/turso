@@ -133,6 +133,12 @@ pub fn alter_enum_values(
         ast::AlterTypeBody::AddVariant { .. } => {
             unreachable!("translate_alter_type sends ADD VARIANT to translate_add_union_variant")
         }
+        ast::AlterTypeBody::AddField { .. }
+        | ast::AlterTypeBody::DropField { .. }
+        | ast::AlterTypeBody::RenameField { .. }
+        | ast::AlterTypeBody::AlterFieldType { .. } => {
+            unreachable!("translate_alter_type sends the changes of a field to alter_struct")
+        }
     }
     Ok(Some(AlteredEnum {
         values: altered,

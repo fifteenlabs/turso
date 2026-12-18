@@ -2113,7 +2113,7 @@ pub enum CreateTypeBody {
     },
 }
 
-/// What `ALTER TYPE` changes in an enum type or a union type.
+/// What `ALTER TYPE` changes in an enum type, a union type or a struct type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AlterTypeBody {
@@ -2131,6 +2131,17 @@ pub enum AlterTypeBody {
         variant: TypeField,
         if_not_exists: bool,
     },
+    /// `ADD FIELD [IF NOT EXISTS] name type`
+    AddField {
+        field: TypeField,
+        if_not_exists: bool,
+    },
+    /// `DROP FIELD [IF EXISTS] name`
+    DropField { name: Name, if_exists: bool },
+    /// `RENAME FIELD from TO to`
+    RenameField { from: Name, to: Name },
+    /// `ALTER FIELD name TYPE type`
+    AlterFieldType { name: Name, field_type: Type },
 }
 
 /// Where `ALTER TYPE ... ADD VALUE` puts the new label, next to an
@@ -2860,6 +2871,29 @@ pub struct TypeField {
     pub name: Name,
     /// field/variant type (recursive — allows nested STRUCT/UNION)
     pub field_type: Type,
+}
+
+impl TypeField {
+    /// The place of a field that `ALTER TYPE ... DROP FIELD` dropped from a
+    /// struct type. It is written `DROPPED`, with no type. A stored value
+    /// reads a field by its position, so the position of a dropped field
+    /// stays in the type.
+    pub fn dropped() -> Self {
+        Self {
+            name: Name::empty(),
+            field_type: Type {
+                name: String::new(),
+                size: None,
+                array_dimensions: 0,
+            },
+        }
+    }
+
+    /// Whether this is the place of a dropped field. A field that a
+    /// statement writes has a type, also when its name is `""`.
+    pub fn is_dropped(&self) -> bool {
+        self.name.as_str().is_empty() && self.field_type.name.is_empty()
+    }
 }
 
 /// The most dimensions an array type can have. A column stores its number of

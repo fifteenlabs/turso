@@ -1492,7 +1492,7 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_LP);
         let mut fields = Vec::new();
         loop {
-            fields.push(self.parse_type_field("expected type after field name in STRUCT/UNION")?);
+            fields.push(self.parse_type_field_or_dropped()?);
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
                     eat_assert!(self, TK_COMMA);
@@ -1502,6 +1502,24 @@ impl<'a> Parser<'a> {
         }
         eat_expect!(self, TK_RP);
         Ok(fields)
+    }
+
+    /// Parses a field of a field list: `name type`, or `DROPPED` for the place
+    /// of a field that `ALTER TYPE ... DROP FIELD` dropped. A field with the
+    /// name `dropped` has a type after it, and the place has none.
+    fn parse_type_field_or_dropped(&mut self) -> Result<TypeField> {
+        let name = self.parse_nm()?;
+        let ends_the_field = matches!(
+            self.peek()?,
+            Some(tok) if tok.token_type == TK_COMMA || tok.token_type == TK_RP
+        );
+        if ends_the_field && !name.quoted() && name.as_str().eq_ignore_ascii_case("DROPPED") {
+            return Ok(TypeField::dropped());
+        }
+        let field_type = self.parse_type()?.ok_or_else(|| {
+            Error::ParseError("expected type after field name in STRUCT/UNION".to_owned())
+        })?;
+        Ok(TypeField { name, field_type })
     }
 
     /// Parses `name type`. `missing_type` is the error for a name alone.
@@ -4640,11 +4658,15 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `ALTER TYPE name ADD VALUE ...`, `ALTER TYPE name RENAME VALUE
-    /// ...` or `ALTER TYPE name ADD VARIANT ...`, after ALTER.
+    /// ...`, `ALTER TYPE name ADD VARIANT ...` or a change of a field of a
+    /// struct type (see [Self::parse_alter_struct_field]), after ALTER.
     fn parse_alter_type(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_TYPE);
         let name_tok = eat_expect!(self, TK_ID);
         let type_name = from_bytes(name_tok.as_bytes());
+        if let Some(body) = self.parse_alter_struct_field()? {
+            return Ok(Stmt::AlterType { type_name, body });
+        }
         let tok = eat_expect!(self, TK_ADD, TK_RENAME);
         let value = eat_expect!(self, TK_ID);
         if tok.token_type == TK_ADD
@@ -4695,6 +4717,96 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(Stmt::AlterType { type_name, body })
+    }
+
+    /// Parses `ADD FIELD [IF NOT EXISTS] name type`, `DROP FIELD [IF EXISTS]
+    /// name`, `RENAME FIELD from TO to` or `ALTER FIELD name TYPE type`, after
+    /// `ALTER TYPE name`. Returns `None`, with nothing read, when the word
+    /// FIELD does not come second: the statement is then one of the other
+    /// forms of ALTER TYPE, or an error that they report.
+    fn parse_alter_struct_field(&mut self) -> Result<Option<AlterTypeBody>> {
+        let action = self.mark(|parser| {
+            let action = eat_expect!(parser, TK_ADD, TK_DROP, TK_RENAME, TK_ALTER).token_type;
+            let word = eat_expect!(parser, TK_ID);
+            if from_bytes_as_str(word.as_bytes()).eq_ignore_ascii_case("FIELD") {
+                Ok(action)
+            } else {
+                Err(Error::ParseError(String::new()))
+            }
+        });
+        let Ok(action) = action else {
+            return Ok(None);
+        };
+        Ok(Some(match action {
+            TK_ADD => {
+                let if_not_exists = self.parse_if_not_exists()?;
+                let field = self.parse_type_field("expected type after field name in ADD FIELD")?;
+                self.refuse_more_than_a_name_and_a_type(&field)?;
+                AlterTypeBody::AddField {
+                    field,
+                    if_not_exists,
+                }
+            }
+            TK_DROP => {
+                let if_exists = self.parse_if_exists()?;
+                AlterTypeBody::DropField {
+                    name: self.parse_nm()?,
+                    if_exists,
+                }
+            }
+            TK_RENAME => {
+                let from = self.parse_nm()?;
+                eat_expect!(self, TK_TO);
+                AlterTypeBody::RenameField {
+                    from,
+                    to: self.parse_nm()?,
+                }
+            }
+            _ => {
+                let name = self.parse_nm()?;
+                eat_expect!(self, TK_TYPE);
+                let field_type = self.parse_type()?.ok_or_else(|| {
+                    Error::ParseError("expected type after TYPE in ALTER FIELD".to_owned())
+                })?;
+                AlterTypeBody::AlterFieldType { name, field_type }
+            }
+        }))
+    }
+
+    /// Fails when `ADD FIELD name type` gives the new field a position or a
+    /// constraint. A stored value reads a field by its position, so a new
+    /// field can only come last, and a stored value that has no such field
+    /// reads NULL, so the field can have no DEFAULT and cannot be NOT NULL.
+    /// The parser of a type reads each word after the name as a word of the
+    /// type, so `INT FIRST` gets here as the name of a type.
+    fn refuse_more_than_a_name_and_a_type(&mut self, field: &TypeField) -> Result<()> {
+        let is_position = |word: &str| {
+            ["FIRST", "BEFORE", "AFTER"]
+                .iter()
+                .any(|position| word.eq_ignore_ascii_case(position))
+        };
+        if field.field_type.name.split_whitespace().any(is_position) {
+            return Err(Error::ParseError(
+                "ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE \
+                 and AFTER are not supported"
+                    .to_owned(),
+            ));
+        }
+        let Some(next) = self.peek()?.map(|tok| tok.token_type) else {
+            return Ok(());
+        };
+        let refused = match next {
+            TK_DEFAULT => "a DEFAULT: a stored value that has no such field reads NULL",
+            TK_NOT | TK_NULL => {
+                "NOT NULL or NULL: a stored value that has no such field reads NULL"
+            }
+            TK_CONSTRAINT | TK_PRIMARY | TK_UNIQUE | TK_CHECK | TK_REFERENCES | TK_COLLATE
+            | TK_GENERATED | TK_AS => "a constraint: it has a name and a type only",
+            _ => return Ok(()),
+        };
+        Err(Error::ParseError(format!(
+            "a field of a struct type cannot have {refused}"
+        )))
     }
 
     /// Parses `[IF NOT EXISTS] name type`, after `ALTER TYPE name ADD VARIANT`.
@@ -13892,6 +14004,229 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_alter_type_struct_field() {
+        let ty = |name: &str| Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        for (sql, expected) in [
+            (
+                "ALTER TYPE point ADD FIELD z REAL",
+                AlterTypeBody::AddField {
+                    field: TypeField {
+                        name: Name::from_string("z"),
+                        field_type: ty("REAL"),
+                    },
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "alter type point add field if not exists \"a b\" \"my type\"",
+                AlterTypeBody::AddField {
+                    field: TypeField {
+                        name: Name::from_string("\"a b\""),
+                        field_type: ty("\"my type\""),
+                    },
+                    if_not_exists: true,
+                },
+            ),
+            // A field can have the name of a word of the statement.
+            (
+                "ALTER TYPE point ADD FIELD field INT",
+                AlterTypeBody::AddField {
+                    field: TypeField {
+                        name: Name::from_string("field"),
+                        field_type: ty("INT"),
+                    },
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TYPE point DROP FIELD y",
+                AlterTypeBody::DropField {
+                    name: Name::from_string("y"),
+                    if_exists: false,
+                },
+            ),
+            (
+                "ALTER TYPE point DROP FIELD IF EXISTS \"key\"",
+                AlterTypeBody::DropField {
+                    name: Name::from_string("\"key\""),
+                    if_exists: true,
+                },
+            ),
+            (
+                "ALTER TYPE point RENAME FIELD y TO label",
+                AlterTypeBody::RenameField {
+                    from: Name::from_string("y"),
+                    to: Name::from_string("label"),
+                },
+            ),
+            (
+                "ALTER TYPE point ALTER FIELD x TYPE BIGINT",
+                AlterTypeBody::AlterFieldType {
+                    name: Name::from_string("x"),
+                    field_type: ty("BIGINT"),
+                },
+            ),
+            (
+                "ALTER TYPE point ALTER FIELD type TYPE type",
+                AlterTypeBody::AlterFieldType {
+                    name: Name::from_string("type"),
+                    field_type: ty("type"),
+                },
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
+                panic!("expected AlterType for {sql}");
+            };
+            assert_eq!(type_name, "point");
+            assert_eq!(*body, expected, "{sql}");
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_alter_type_struct_field_rejects_other_forms() {
+        for (sql, expected) in [
+            (
+                "ALTER TYPE point ADD FIELD z",
+                "expected type after field name",
+            ),
+            ("ALTER TYPE point ADD FIELD z INT, w INT", "syntax error"),
+            ("ALTER TYPE point ADD FIELD (z INT)", "syntax error"),
+            ("ALTER TYPE point ADD FIELD IF EXISTS z INT", "syntax error"),
+            (
+                "ALTER TYPE point ADD FIELD z INT FIRST",
+                "FIRST, BEFORE and AFTER",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT AFTER x",
+                "FIRST, BEFORE and AFTER",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z DOUBLE PRECISION before x",
+                "FIRST, BEFORE and AFTER",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT DEFAULT 1",
+                "cannot have a DEFAULT",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT NOT NULL",
+                "cannot have NOT NULL or NULL",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT NULL",
+                "cannot have NOT NULL or NULL",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT PRIMARY KEY",
+                "cannot have a constraint",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT REFERENCES t(a)",
+                "cannot have a constraint",
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT COLLATE nocase",
+                "cannot have a constraint",
+            ),
+            ("ALTER TYPE point DROP FIELD", "incomplete input"),
+            ("ALTER TYPE point DROP FIELD y CASCADE", "syntax error"),
+            ("ALTER TYPE point DROP FIELD y, x", "syntax error"),
+            (
+                "ALTER TYPE point DROP FIELD IF NOT EXISTS y",
+                "syntax error",
+            ),
+            ("ALTER TYPE point RENAME FIELD y", "incomplete input"),
+            ("ALTER TYPE point RENAME FIELD y label", "syntax error"),
+            ("ALTER TYPE point RENAME FIELD y TO", "incomplete input"),
+            ("ALTER TYPE point ALTER FIELD x BIGINT", "syntax error"),
+            (
+                "ALTER TYPE point ALTER FIELD x TYPE",
+                "expected type after TYPE",
+            ),
+            (
+                "ALTER TYPE point ALTER FIELD x SET NOT NULL",
+                "syntax error",
+            ),
+            (
+                "ALTER TYPE point ALTER FIELD x DROP DEFAULT",
+                "syntax error",
+            ),
+            // The other forms keep their errors.
+            ("ALTER TYPE point DROP VARIANT n", "syntax error"),
+            ("ALTER TYPE point DROP VALUE 'a'", "syntax error"),
+            ("ALTER TYPE point ALTER x TYPE INT", "syntax error"),
+            ("ALTER TYPE point RENAME VARIANT n TO m", "expected VALUE"),
+            ("ALTER TYPE point ADD FIELDS z INT", "expected VALUE"),
+        ] {
+            match Parser::new(sql.as_bytes()).next().unwrap() {
+                Ok(cmd) => panic!("{sql} was accepted: {cmd}"),
+                Err(error) => assert!(error.to_string().contains(expected), "{sql}: {error}"),
+            }
+        }
+    }
+
+    /// `DROPPED` alone is the place of a dropped field. With a type after
+    /// it, it is a field with that name.
+    #[test]
+    fn test_create_type_struct_with_dropped_fields() {
+        for (sql, dropped) in [
+            (
+                "CREATE TYPE p AS STRUCT (x INT, DROPPED, z INT)",
+                vec![false, true, false],
+            ),
+            (
+                "CREATE TYPE p AS STRUCT (dropped, x INT, Dropped)",
+                vec![true, false, true],
+            ),
+            ("CREATE TYPE p AS STRUCT (DROPPED)", vec![true]),
+            (
+                "CREATE TYPE p AS STRUCT (dropped INT, x INT)",
+                vec![false, false],
+            ),
+            (
+                "CREATE TYPE p AS STRUCT (\"\" INT, x INT)",
+                vec![false, false],
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateType {
+                body: CreateTypeBody::Struct(fields),
+                ..
+            }) = &cmd
+            else {
+                panic!("expected a struct for {sql}");
+            };
+            let is_dropped: Vec<bool> = fields.iter().map(TypeField::is_dropped).collect();
+            assert_eq!(is_dropped, dropped, "{sql}");
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+        for sql in [
+            "CREATE TYPE p AS STRUCT (x INT, \"DROPPED\")",
+            "CREATE TYPE p AS STRUCT (x INT, y)",
+            "CREATE TYPE p AS STRUCT (x INT, DROPPED DROPPED,)",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
     }
 
     #[test]

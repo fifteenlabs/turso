@@ -873,6 +873,43 @@ impl WriteSql for Stmt {
                         variant.name.write_sql(s, context)?;
                         variant.field_type.write_sql(s, context)?;
                     }
+                    AlterTypeBody::AddField {
+                        field,
+                        if_not_exists,
+                    } => {
+                        s.keyword("ADD")?;
+                        s.text("FIELD")?;
+                        if *if_not_exists {
+                            s.keyword("IF")?;
+                            s.keyword("NOT")?;
+                            s.keyword("EXISTS")?;
+                        }
+                        field.name.write_sql(s, context)?;
+                        field.field_type.write_sql(s, context)?;
+                    }
+                    AlterTypeBody::DropField { name, if_exists } => {
+                        s.keyword("DROP")?;
+                        s.text("FIELD")?;
+                        if *if_exists {
+                            s.keyword("IF")?;
+                            s.keyword("EXISTS")?;
+                        }
+                        name.write_sql(s, context)?;
+                    }
+                    AlterTypeBody::RenameField { from, to } => {
+                        s.keyword("RENAME")?;
+                        s.text("FIELD")?;
+                        from.write_sql(s, context)?;
+                        s.keyword("TO")?;
+                        to.write_sql(s, context)?;
+                    }
+                    AlterTypeBody::AlterFieldType { name, field_type } => {
+                        s.keyword("ALTER")?;
+                        s.text("FIELD")?;
+                        name.write_sql(s, context)?;
+                        s.text("TYPE")?;
+                        field_type.write_sql(s, context)?;
+                    }
                 }
                 Ok(())
             }
@@ -2813,6 +2850,10 @@ fn write_type_fields<C: ToSqlContext>(
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             s.punct(",")?;
+        }
+        if field.is_dropped() {
+            s.text("DROPPED")?;
+            continue;
         }
         field.name.write_sql(s, context)?;
         field.field_type.write_sql(s, context)?;
