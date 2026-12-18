@@ -3705,8 +3705,35 @@ pub(super) fn resolve_struct_from_expr(
                         None
                     }
                 }
+                // struct_set(expr, 'field', value) → the type of expr
+                "struct_set" if args.len() == 3 => {
+                    resolve_struct_from_expr(&args[0], referenced_tables, resolver)
+                }
                 _ => None,
             }
+        }
+        // column.field and column.variant, after the binder resolved them:
+        // the type of the field or of the variant, when it is a struct.
+        ast::Expr::FieldAccess {
+            base,
+            field,
+            resolved: _resolved,
+        } => {
+            let base_td = resolve_struct_from_expr(base, referenced_tables, resolver)
+                .or_else(|| resolve_union_from_column(base, referenced_tables, resolver))?;
+            let member_type = base_td
+                .find_struct_field(field.as_str())
+                .map(|(_, field_def)| field_def.type_name.as_str())
+                .or_else(|| {
+                    base_td
+                        .find_union_variant(field.as_str())
+                        .map(|(_, variant)| variant.type_name.as_str())
+                })?;
+            resolver
+                .schema()
+                .get_type_def_unchecked(member_type)
+                .filter(|td| td.is_struct())
+                .cloned()
         }
         _ => None,
     }
@@ -3935,6 +3962,15 @@ pub(super) fn validate_custom_type_function_call(
                 crate::bail_parse_error!(
                     "struct_extract() second argument must be a string literal"
                 );
+            }
+        }
+        "struct_set" => {
+            resolver.require_custom_types("Struct features")?;
+            if args.len() != 3 {
+                crate::bail_parse_error!("struct_set() requires exactly 3 arguments");
+            }
+            if !matches!(&*args[1], ast::Expr::Literal(ast::Literal::String(_))) {
+                crate::bail_parse_error!("struct_set() second argument must be a string literal");
             }
         }
         // Unions

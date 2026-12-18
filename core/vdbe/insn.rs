@@ -1276,6 +1276,16 @@ pub enum Insn {
         dest: usize,
     },
 
+    /// Copy a struct blob with the value of `value_reg` at the position
+    /// `field_index`. The other values keep their bytes.
+    /// If src_reg is NULL, dest = NULL.
+    StructSetField {
+        src_reg: usize,
+        field_index: usize,
+        value_reg: usize,
+        dest: usize,
+    },
+
     /// Pack a tag index and a value into a union blob.
     /// Format: [tag_index: 1 byte][record-format value].
     UnionPack {
@@ -2737,6 +2747,7 @@ impl InsnVariants {
             InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
+            InsnVariants::StructSetField => execute::op_struct_set_field,
             InsnVariants::UnionPack => execute::op_union_pack,
             InsnVariants::UnionTag => execute::op_union_tag,
             InsnVariants::UnionExtract => execute::op_union_extract,

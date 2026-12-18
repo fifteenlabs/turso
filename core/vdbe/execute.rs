@@ -3354,6 +3354,52 @@ pub(super) fn op_struct_field(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// Copy a struct blob with another value at one position.
+pub(super) fn op_struct_set_field(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        StructSetField {
+            src_reg,
+            field_index,
+            value_reg,
+            dest,
+        },
+        insn
+    );
+
+    let changed = match state.registers[*src_reg].get_value() {
+        Value::Null => None,
+        Value::Blob(record) => Some(super::struct_value::set_field(
+            record,
+            *field_index,
+            state.registers[*value_reg].get_value(),
+        )?),
+        other => {
+            return Err(LimboError::SqlError(format!(
+                "struct_set() needs a value of a struct type, not {}",
+                other.value_type()
+            ))
+            .into());
+        }
+    };
+    match changed {
+        Some(record) => {
+            let mut blob = <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(record.len());
+            blob.extend_from_slice(&record);
+            state.registers.set_value(*dest, Value::Blob(blob));
+        }
+        None => state.registers.set_null(*dest),
+    }
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 /// Pack a tag name and a value into a union blob.
 /// Format: [tag_name_len: 1 byte][tag_name: N bytes][record-format value]
 /// The tag name is embedded directly in the instruction as a String.

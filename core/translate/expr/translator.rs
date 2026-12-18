@@ -2202,6 +2202,22 @@ fn translate_function_call_expr(
                                 [src_reg <- 0],
                                 Insn::StructField { src_reg, field_index, dest: target_register })
                 }
+                ScalarFunc::StructSetFunc => {
+                    let args = expect_arguments_exact!(args, 3, srf);
+                    let field_name = extract_string_literal(&args[1])?;
+                    let td = resolve_struct_from_expr(&args[0], referenced_tables, resolver);
+                    let (field_index, _) = td
+                        .as_ref()
+                        .and_then(|td| td.find_struct_field(&field_name))
+                        .ok_or_else(|| {
+                            crate::LimboError::ParseError(format!(
+                                "cannot resolve struct field '{field_name}' for struct_set"
+                            ))
+                        })?;
+                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
+                                [src_reg <- 0, value_reg <- 2],
+                                Insn::StructSetField { src_reg, field_index, value_reg, dest: target_register })
+                }
                 ScalarFunc::NextVal | ScalarFunc::SetVal => translate_sequence_function(
                     program,
                     args,

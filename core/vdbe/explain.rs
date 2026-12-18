@@ -894,6 +894,20 @@ fn insn_to_row(
                 0,
                 String::new(),
             ),
+            Insn::StructSetField {
+                src_reg,
+                field_index,
+                value_reg,
+                dest,
+            } => (
+                "StructSetField",
+                *src_reg as i64,
+                *field_index as i64,
+                *dest as i64,
+                Value::build_text(""),
+                *value_reg as i64,
+                String::new(),
+            ),
             Insn::UnionPack {
                 tag_index,
                 value_reg,

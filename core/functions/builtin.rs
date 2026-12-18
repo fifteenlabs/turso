@@ -413,6 +413,7 @@ pub(crate) fn resolve_builtin_function_name(
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
         "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
+        "struct_set" => Ok(Some(Func::Scalar(ScalarFunc::StructSetFunc))),
         "union_value" => Ok(Some(Func::Scalar(ScalarFunc::UnionValueFunc))),
         "union_tag" => Ok(Some(Func::Scalar(ScalarFunc::UnionTagFunc))),
         "union_extract" => Ok(Some(Func::Scalar(ScalarFunc::UnionExtractFunc))),
@@ -1165,6 +1166,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::StructPack
         | ScalarFunc::StructExtractFunc
+        | ScalarFunc::StructSetFunc
         | ScalarFunc::UnionValueFunc
         | ScalarFunc::UnionTagFunc
         | ScalarFunc::UnionExtractFunc => Err(LimboError::InternalError(format!(

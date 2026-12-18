@@ -1121,6 +1121,9 @@ pub enum ScalarFunc {
     // Struct/Union construction and access
     StructPack,
     StructExtractFunc,
+    /// `struct_set(value, 'field', new)`: the struct value with another
+    /// value for one field.
+    StructSetFunc,
     UnionValueFunc,
     UnionTagFunc,
     UnionExtractFunc,
@@ -1243,6 +1246,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::Record => true,
             ScalarFunc::StructPack
             | ScalarFunc::StructExtractFunc
+            | ScalarFunc::StructSetFunc
             | ScalarFunc::UnionValueFunc
             | ScalarFunc::UnionTagFunc
             | ScalarFunc::UnionExtractFunc => true,
@@ -1281,6 +1285,7 @@ impl ScalarFunc {
             // A value of whatever struct or union type it is compared with or
             // stored in, such as `pos <> struct_pack(0, 0)` on a point column.
             | Self::StructPack
+            | Self::StructSetFunc
             | Self::UnionValueFunc
             // Always NULL.
             | Self::Attach
@@ -1483,6 +1488,7 @@ impl ScalarFunc {
             | Self::Record
             | Self::StructPack
             | Self::StructExtractFunc
+            | Self::StructSetFunc
             | Self::UnionValueFunc
             | Self::UnionTagFunc
             | Self::UnionExtractFunc
@@ -1619,6 +1625,7 @@ impl Display for ScalarFunc {
             Self::Record => "record",
             Self::StructPack => "struct_pack",
             Self::StructExtractFunc => "struct_extract",
+            Self::StructSetFunc => "struct_set",
             Self::UnionValueFunc => "union_value",
             Self::UnionTagFunc => "union_tag",
             Self::UnionExtractFunc => "union_extract",
@@ -1788,6 +1795,7 @@ impl ScalarFunc {
             // Standalone calls produce a generic record blob.
             Self::StructPack | Self::Record => &[-1],
             Self::StructExtractFunc => &[2], // struct_extract(col, 'field')
+            Self::StructSetFunc => &[3],     // struct_set(col, 'field', value)
             Self::UnionValueFunc => &[2],    // union_value('tag', value)
             Self::UnionTagFunc => &[1],      // union_tag(col)
             Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')

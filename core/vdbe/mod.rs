@@ -18,6 +18,7 @@
 //! <https://www.sqlite.org/opcode.html>
 
 pub(crate) mod registers;
+mod struct_value;
 
 use crate::alloc::{TryReserveError, TursoFromIterator};
 use crate::translate::plan::BitSet;
