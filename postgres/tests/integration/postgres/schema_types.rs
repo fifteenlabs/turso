@@ -190,6 +190,37 @@ fn add_variant_is_a_syntax_error(db: TempDatabase) {
     );
 }
 
+/// The statements that change the fields of a struct type belong to the
+/// SQLite parser too. They are syntax errors here, and an enum type stays as
+/// it is.
+#[turso_macros::test]
+fn a_change_of_a_struct_field_is_a_syntax_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE color AS ENUM ('red', 'green')")
+        .unwrap();
+    for sql in [
+        "ALTER TYPE color ADD FIELD blue text",
+        "ALTER TYPE color ADD FIELD IF NOT EXISTS blue text",
+        "ALTER TYPE color DROP FIELD red",
+        "ALTER TYPE color DROP FIELD IF EXISTS red",
+        "ALTER TYPE color RENAME FIELD red TO crimson",
+        "ALTER TYPE color ALTER FIELD red TYPE int",
+        "CREATE TYPE point AS STRUCT (x int, DROPPED)",
+    ] {
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(error.contains("syntax error"), "{sql}: {error}");
+    }
+    conn.execute("ALTER TYPE color ADD VALUE 'blue'").unwrap();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, c color)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'red'), (2, 'blue')")
+        .unwrap();
+    assert_eq!(
+        texts(&conn, "SELECT c::text FROM t ORDER BY id"),
+        ["red", "blue"]
+    );
+}
+
 #[turso_macros::test]
 fn a_type_made_by_a_statement_prepared_again_has_its_whole_key(db: TempDatabase) {
     let first = db.connect_postgres();
