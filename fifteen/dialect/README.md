@@ -361,8 +361,10 @@ when it is compiled, also when it was prepared before the drop.
 
 The check reads `struct_pack()` where it is the value of the column, a
 field of such a value, the value of `union_value()`, the new value of
-`struct_set()`, and a branch of `CASE`, `coalesce()` or `ifnull()`. It does
-not see:
+`struct_set()`, a branch of `CASE`, `coalesce()`, `ifnull()` or `iif()`,
+and the first argument of `nullif()`. NULL in parentheses is NULL. The
+DEFAULT of a column is checked as a written value, in each statement that
+takes it. The check does not see:
 
 - a value that is bound as bytes, as diesel binds a struct or a union;
 - a row of a `VALUES` clause that has more than one row, and `INSERT ...
@@ -372,6 +374,18 @@ not see:
 The engine stores such a value as it is, and does not check its length or
 the kinds of its values against the type. A program that makes the bytes
 itself must write NULL at the position of each dropped field.
+
+A trigger and a DEFAULT are statements that the schema stores, and nobody
+compiles them again by hand. One whose `struct_pack()` has a value at the
+position of a field would fail each time it runs after the field is
+dropped, and the table of the trigger would take no write. So `DROP FIELD`
+runs the same check on them against the type as it will be, and is refused
+when one fails: `cannot drop field x of type point: trigger tr writes a
+struct_pack() that has a value at the position of the field, ...`. Write
+NULL at the position in the trigger or the DEFAULT first, or use
+`struct_set()` there. The check sees in a trigger what it sees in a
+statement: an `INSERT` with one row of `VALUES`, the `SET` of an `UPDATE`
+and of `ON CONFLICT DO UPDATE`.
 
 `struct_set(value, 'field', new_value)` names the field, so it needs no
 care for positions. It gives a copy of `value` with `new_value` at the
@@ -390,8 +404,12 @@ UPDATE contacts SET social = union_value('telegram',
 WHERE union_tag(social) = 'telegram';
 ```
 
+`value` can be in parentheses, and a column can have its table before it.
 `struct_set(struct_pack(...), ...)` fails: `struct_pack()` alone has no
-type. Bytes that are not a record give an error.
+type. Bytes that are not a record give the error `struct_set(): the value
+is not a stored value of a struct type: ...`; `column.field` and
+`struct_extract()` report such bytes as `Corrupt database: ...`, though the
+file is sound.
 
 ### A key that compares whole values
 
@@ -410,11 +428,52 @@ base of a domain:
 - a `PRIMARY KEY` or `UNIQUE` column of such a type;
 - an index whose key gives or uses such a value, as
   `union_extract(social, 'telegram')`, `struct_extract(o, 'inner')` or
-  `hex(tg)`, and a partial index whose `WHERE` uses one.
+  `hex(tg)`, and a partial index whose `WHERE` uses one;
+- a key or a `WHERE` of an index that names a column of arrays of such a
+  type, in any way but `IS NULL` and `IS NOT NULL`: `tgs[1]`,
+  `array_length(tgs)`, `hex(tgs)`. No expression takes a field out of an
+  element without the bytes of the element;
+- a key or a `WHERE` of an index that names a generated column whose
+  expression uses such a value, as `g TEXT AS (hex(tg))`, also through a
+  second generated column.
 
 The error names the key: `cannot add a field to type telegram_id: key column
-tg of table k compares whole values of the type, ...`. Tables of attached
-databases and of the temporary database count.
+tg of table k compares whole values of the type, ...`.
+
+**What the check reads.** It reads the schema that the connection which
+runs the statement has: the main database, the temporary database of this
+connection, and the databases that this connection has attached at this
+time. It does not read:
+
+- the temporary database of another connection or of another process;
+- a database file that uses the types of this main database and is not
+  attached when the statement runs.
+
+A key there is not seen, so the statement is not refused, and that key
+then holds a value in both forms: its `UNIQUE` takes `(7, 'alice')` twice.
+The same holds for a trigger, a view or an index there that names a
+dropped or renamed field: it fails when it next runs. Before `ADD FIELD`
+or `DROP FIELD` on a type, make sure that no other connection has a
+temporary table with a key on it, and attach each database that uses it.
+
+**A key that is made after the change.** The check runs when the type
+changes, not when a key is made. After `ADD FIELD` or `DROP FIELD` a table
+can have rows of both forms, and `CREATE UNIQUE INDEX ... (hex(tg))`, a
+`UNIQUE` column of a new table that is filled with `INSERT ... SELECT`, and
+each other new key on whole values then take one value twice. The engine
+cannot know this without reading each row. Write the rows again before the
+key is made, so that each has the new form:
+
+```sql
+-- after ADD FIELD access_hash: each row gets a value at each position
+UPDATE contacts SET tg = struct_set(tg, 'access_hash', tg.access_hash);
+-- after DROP FIELD: write the fields that are left, with NULL at the
+-- position of each dropped field
+UPDATE contacts SET tg = struct_pack(tg.chat_id, tg.username, NULL, tg.access_hash);
+```
+
+Or make the key on the fields and not on the value, which is right for
+each form.
 
 A key that takes a field out of the value is not such a key, because a
 field reads the same from each form: `struct_extract(tg, 'chat_id')`,
@@ -456,8 +515,12 @@ The engine does not change a value to the type of its field, when it stores
 the value or when it reads it: the type of a field is a name. So the
 statement only gives the field a type that stores the same kind of value:
 `INT`, `INTEGER` and a type or domain over an integer are one kind, and so
-are the ones over `REAL`, over `TEXT`, over `BLOB` and over `ANY`. It is for
-a field that gets a domain, or loses one.
+are the ones over `REAL`, over `TEXT`, over `BLOB` and over `ANY`. The new
+type is one of these five kinds by its own name, as `INTEGER` for `INT`. An
+enum and a domain are refused as the new type: the stored values were not
+checked against the labels of the enum or the CHECK of the domain, and the
+statement reads no value. It is for a field that loses a domain or an enum,
+and for another name of the same kind.
 
 Each other change is refused, with the way to do it:
 
@@ -485,11 +548,13 @@ A field of a struct or union type, and a change to one, are refused too.
 | `ADD FIELD ... FIRST`, `BEFORE`, `AFTER` | `ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE and AFTER are not supported` |
 | `ADD FIELD ... DEFAULT`, `NOT NULL`, a constraint | `a field of a struct type cannot have a DEFAULT: ...` |
 | `ADD FIELD`, `DROP FIELD`: a key compares whole values | `cannot add a field to type name: key column c of table t compares whole values of the type, ...` |
-| `DROP FIELD`, `RENAME FIELD`, `ALTER FIELD`: no such field | `no such field f in type name` |
+| `DROP FIELD`, `RENAME FIELD`, `ALTER FIELD`: no such field | `no such field 'f' in type name` |
 | `DROP FIELD`: the last field of the type | `cannot drop field f of type name: it is the only field of the type` |
 | `DROP FIELD`, `RENAME FIELD`: a stored expression names the field | `cannot drop field f of type name: index i depends on it` |
 | `RENAME FIELD`: the type has a field of the new name | `field f of type name already exists` |
+| `DROP FIELD`: a trigger or a DEFAULT writes a `struct_pack()` with a value at the position | `cannot drop field f of type name: trigger tr writes a struct_pack() that has a value at the position of the field, ...` |
 | `ALTER FIELD`: the new type stores another kind of value | `cannot change the type of field f of type name from INT to TEXT: ...` |
+| `ALTER FIELD`: the new type is an enum or a domain | `cannot change the type of field f of type name from INT to e: e is an enum, and the stored values are not checked against it. ...` |
 
 With `IF NOT EXISTS`, `ADD FIELD` does nothing when the type has a field of
 this name. With `IF EXISTS`, `DROP FIELD` does nothing when it has none. The
@@ -515,7 +580,10 @@ still right, because no position moves.
 
 A process that has the database open reads the schema again when its
 statement names a field that another process added or renamed, or has a
-`struct_pack()` with a value for the new field. In a transaction that has
+`struct_pack()` with a value for the new field. `DROP FIELD`, `RENAME FIELD`
+and `ALTER FIELD` of such a field do so too, and a statement with `IF
+EXISTS` or `IF NOT EXISTS` reads the database before it decides that it has
+nothing to do. In a transaction that has
 read or written, such a statement fails until the transaction ends.
 
 The types are the types of the main database. The statements have no
