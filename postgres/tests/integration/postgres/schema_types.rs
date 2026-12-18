@@ -161,6 +161,35 @@ fn a_statement_prepared_again_after_another_connection_changed_the_schema_keeps_
     );
 }
 
+/// `ALTER TYPE ... ADD VARIANT` adds a variant to a union type of the SQLite
+/// parser. PostgreSQL has no union types and its parser does not know the
+/// statement, so it is a syntax error here, and an enum type stays as it is.
+#[turso_macros::test]
+fn add_variant_is_a_syntax_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE color AS ENUM ('red', 'green')")
+        .unwrap();
+    for sql in [
+        "ALTER TYPE color ADD VARIANT blue text",
+        "ALTER TYPE color ADD VARIANT IF NOT EXISTS blue text",
+    ] {
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(error.contains("syntax error"), "{sql}: {error}");
+    }
+    conn.execute("ALTER TYPE color ADD VALUE 'blue'").unwrap();
+    conn.execute("ALTER TYPE color RENAME VALUE 'red' TO 'crimson'")
+        .unwrap();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, c color)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'crimson'), (2, 'blue')")
+        .unwrap();
+    assert!(conn.execute("INSERT INTO t VALUES (3, 'red')").is_err());
+    assert_eq!(
+        texts(&conn, "SELECT c::text FROM t ORDER BY id"),
+        ["crimson", "blue"]
+    );
+}
+
 #[turso_macros::test]
 fn a_type_made_by_a_statement_prepared_again_has_its_whole_key(db: TempDatabase) {
     let first = db.connect_postgres();
