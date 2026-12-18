@@ -1265,8 +1265,10 @@ impl Connection {
         if self.db.shared_wal_coordination()?.is_none() {
             return Ok(false);
         }
+        // Compiling again fails in the same way unless the schema moved.
+        let compiled_with = self.schema.read().schema_version;
         self.maybe_reparse_schema()?;
-        Ok(true)
+        Ok(self.db.schema.lock().schema_version != compiled_with)
     }
 
     #[turso_macros::trace_stack]
