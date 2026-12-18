@@ -3985,12 +3985,8 @@ fn check_new_variant_type(
     Ok(())
 }
 
-/// The name that the row of a type has in the catalog. CREATE TYPE gives the
-/// row the key of the name that it was written with, and it writes this name
-/// into the stored statement, where a quoted name gets a second pair of
-/// quotes. ALTER TYPE and DROP TYPE must not take the name from their own
-/// statement: the registry finds the type `t` for `"t"` too, and a row with
-/// the name `"t"` is not the row of the type.
+/// The name of the row of a type in the catalog. It is not the name in the
+/// statement: the registry finds the type `t` for `"t"` too, which has no row.
 fn type_row_name(type_def: &TypeDef, resolver: &Resolver) -> String {
     normalize_ident(
         resolver.schema().ident_rules(),

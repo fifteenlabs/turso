@@ -3412,14 +3412,9 @@ pub(super) fn op_union_tag(
             let tag_index = blob[0] as usize;
             match tag_names.get(tag_index) {
                 Some(name) => Some(name),
-                // The statement could not tell the union type of the value
-                // when it was compiled, so it has no names.
+                // The statement could not tell the union type when compiled.
                 None if tag_names.is_empty() => None,
-                // The statement has the names of the variants from the
-                // time when it was compiled, and the value has a later
-                // variant. The engine does not check the bytes of a union
-                // value that it stores, so there is more than one way to
-                // such a value, and the error names no single cause.
+                // Stored union bytes are not checked, so no single cause.
                 None => {
                     return Err(LimboError::SqlError(format!(
                         "union value has variant number {tag_index}, but the statement knows \
