@@ -447,8 +447,8 @@ view or the trigger first and make it again after the change.
   domain, are checked by the name of the field only: they read several
   tables under other names, which only the binder resolves. They refuse the
   change of each field of this name, of any struct type, also where
-  `table.column` is written with the name. In 79 000 random statements of
-  the fuzz test, 186 changes of 9 000 were refused for this reason alone.
+  `table.column` is written with the name. In a run of the fuzz test, 1 895
+  of 138 044 changes of a type were refused for this reason alone.
 
 ### ALTER FIELD ... TYPE
 

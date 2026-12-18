@@ -108,6 +108,61 @@ async fn database_of_the_old_base_changes_its_fields() {
     assert_eq!(rows(&conn, "PRAGMA integrity_check").await, ["ok"]);
 }
 
+/// A database that the commit 1491d95f74 wrote, the first one with these
+/// statements. Its type `tg` got a field, had a field renamed and lost a
+/// field, so its catalog has `DROPPED`, and it has rows from before and
+/// from after the changes. A later build must read it as this one does.
+const DROPPED_FIELD_DATABASE: &[u8] = include_bytes!("fixtures/struct_fields_1491d95f74.db");
+
+#[tokio::test]
+async fn database_with_a_dropped_field_reads_as_it_was_written() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dropped.db");
+    std::fs::write(&path, DROPPED_FIELD_DATABASE).unwrap();
+    let conn = open(path.to_str().unwrap()).await.unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT sql FROM __turso_internal_types ORDER BY name"
+        )
+        .await,
+        [
+            "CREATE TYPE social AS UNION(telegram tg, slack TEXT)",
+            "CREATE TYPE tg AS STRUCT (chat_id INT, handle TEXT, DROPPED, access_hash INT)",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, union_tag(s), s.telegram.chat_id, s.telegram.handle, \
+             s.telegram.access_hash, hex(s), t.handle, t.access_hash, hex(t) \
+             FROM contacts ORDER BY id"
+        )
+        .await,
+        [
+            "1|telegram|7|alice|NULL|0002240401171107616C6963657031|alice|41|\
+             050117110107616C696365703129",
+            "2|slack|NULL|NULL|NULL|0102115531|NULL|NULL|",
+            "3|telegram|8|bob|42|000220050113000108626F622A|bob|42|050113000108626F622A",
+        ]
+    );
+    let by_chat = "SELECT id FROM contacts \
+                   WHERE struct_extract(union_extract(s, 'telegram'), 'chat_id') = 8";
+    assert_eq!(rows(&conn, by_chat).await, ["3"]);
+    let plan = rows(&conn, &format!("EXPLAIN QUERY PLAN {by_chat}")).await;
+    assert!(plan[0].contains("contacts_chat"), "{plan:?}");
+    // The name of the dropped field reads nothing, and a new field of the
+    // name does not read the bytes of the old one.
+    let refused = error(&conn, "SELECT t.photo_id FROM contacts").await;
+    assert!(refused.contains("photo_id"), "{refused}");
+    batch(&conn, "ALTER TYPE tg ADD FIELD photo_id TEXT").await;
+    assert_eq!(
+        rows(&conn, "SELECT id, t.photo_id FROM contacts ORDER BY id").await,
+        ["1|NULL", "2|NULL", "3|NULL"]
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check").await, ["ok"]);
+}
+
 /// The number of rows of the large table. It is small, so that the test is
 /// fast in every profile; `STRUCT_FIELDS_ROWS` sets another number for a
 /// measurement.
