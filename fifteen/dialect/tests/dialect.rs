@@ -1,68 +1,10 @@
 //! Tests of [`turso_fifteen::FifteenDialect`] through the Rust SDK, which
 //! selects it when the custom types flag is on.
 
-use tempfile::TempDir;
-use turso::{Builder, Connection, Value};
+mod common;
 
-/// A database that the commit d2eda7d8cc wrote, before the SQLite frontend
-/// lost custom types. It has STRUCT and UNION types, a STRICT table with
-/// columns of them and of BIGINT, BOOLEAN, DATE and SMALLINT, indexes on
-/// `union_tag`, `union_extract` and `struct_extract`, 300 rows, and a table
-/// with an FTS index.
-const OLD_DATABASE: &[u8] = include_bytes!("fixtures/custom_types_d2eda7d8cc.db");
-
-async fn open(path: &str) -> turso::Result<Connection> {
-    Builder::new_local(path)
-        .experimental_custom_types(true)
-        .experimental_index_method(true)
-        .build()
-        .await?
-        .connect()
-}
-
-fn show(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".to_string(),
-        Value::Integer(integer) => integer.to_string(),
-        Value::Real(real) => real.to_string(),
-        Value::Text(text) => text.clone(),
-        Value::Blob(blob) => format!(
-            "x'{}'",
-            blob.iter().map(|b| format!("{b:02X}")).collect::<String>()
-        ),
-    }
-}
-
-/// The rows of `sql`, each as its values joined with `|`.
-async fn rows(conn: &Connection, sql: &str) -> Vec<String> {
-    let mut rows = conn
-        .query(sql, ())
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await.unwrap_or_else(|e| panic!("{sql}: {e}")) {
-        let values: Vec<String> = (0..row.column_count())
-            .map(|i| show(&row.get_value(i).unwrap()))
-            .collect();
-        out.push(values.join("|"));
-    }
-    out
-}
-
-async fn error(conn: &Connection, sql: &str) -> String {
-    match conn.execute(sql, ()).await {
-        Ok(_) => panic!("{sql}: expected an error"),
-        Err(e) => e.to_string(),
-    }
-}
-
-fn old_database() -> (TempDir, String) {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("old.db");
-    std::fs::write(&path, OLD_DATABASE).unwrap();
-    let path = path.to_str().unwrap().to_string();
-    (dir, path)
-}
+use common::{error, old_database, open, rows};
+use turso::Builder;
 
 #[tokio::test]
 async fn new_database_has_struct_union_and_builtin_types() {
