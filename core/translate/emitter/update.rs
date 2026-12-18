@@ -858,9 +858,9 @@ fn emit_update_column_values<'a>(
                         .ok()
                         .flatten()
                         .is_some_and(|r| r.has_encode_or_coerce());
-                    program.with_target_union_type(
+                    program.with_target_column(
                         t_ctx.resolver.schema(),
-                        &table_column.ty_str,
+                        table_column,
                         |program| {
                             if has_custom_encode {
                                 translate_expr_no_constant_opt(

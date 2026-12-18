@@ -679,7 +679,7 @@ pub(super) fn emit_upsert(
                 }
                 let col = &table.columns()[*col_idx];
                 let set_value_reg = layout.to_register(new_start, *col_idx);
-                program.with_target_union_type(resolver.schema(), &col.ty_str, |program| {
+                program.with_target_column(resolver.schema(), col, |program| {
                     translate_expr_no_constant_opt(
                         program,
                         Some(&do_update.tables),

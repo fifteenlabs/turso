@@ -3442,7 +3442,7 @@ fn translate_column(
     default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
-        program.with_target_union_type(resolver.schema(), &column.ty_str, |program| {
+        program.with_target_column(resolver.schema(), column, |program| {
             translate_value_fn(program, value_index, column_register)
         })?;
     } else if column.is_generated() {

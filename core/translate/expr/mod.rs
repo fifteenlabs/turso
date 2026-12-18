@@ -39,6 +39,7 @@ use crate::{LimboError, Numeric, Result, Value};
 
 #[macro_use]
 mod metadata;
+mod struct_value_check;
 
 mod affinity;
 mod arrays;

@@ -122,6 +122,7 @@ pub fn translate_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    struct_value_check::check_value_of_target_column(program, expr, resolver)?;
     let mut constant_span = None;
     let mut run_once = None;
     if expr.is_constant(resolver) {

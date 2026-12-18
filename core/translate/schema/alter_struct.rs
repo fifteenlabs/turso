@@ -381,7 +381,7 @@ fn storage_class(schema: &Schema, declared: &str) -> Result<Option<String>> {
 
 /// The struct or union type that the type with the name `declared` is, when
 /// the type is one, or is a domain over one.
-fn composite_type_named<'a>(
+pub(crate) fn composite_type_named<'a>(
     schema: &'a Schema,
     declared: &str,
 ) -> Option<&'a Arc<TypeDef>> {

@@ -1,4 +1,5 @@
 mod alter_struct;
+pub(crate) use alter_struct::composite_type_named;
 mod sqlite_schema_alter_rows;
 mod sqlite_schema_rows;
 

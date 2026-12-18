@@ -419,6 +419,10 @@ pub struct ProgramBuilder {
     ///
     /// Only [Self::with_target_union_type] changes it.
     target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// The struct or union type of the column that the next expression gives
+    /// the value of. The translation of that expression takes it, so no
+    /// expression inside it sees it. Only [Self::with_target_column] sets it.
+    value_target_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -981,6 +985,7 @@ impl ProgramBuilder {
             materialized_ctes: HashMap::default(),
             next_subquery_eqp_id: 1,
             target_union_type: None,
+            value_target_type: None,
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
@@ -1046,6 +1051,34 @@ impl ProgramBuilder {
         let result = f(self);
         self.target_union_type = earlier;
         result
+    }
+
+    /// Runs `f`, which translates the value that a statement writes to
+    /// `column`. Like [Self::with_target_union_type] for the type of the
+    /// column. The first expression that `f` translates is also checked as a
+    /// value of that type, when the type is a struct or union type (see
+    /// `translate::expr::struct_value_check`). An array column has no such
+    /// check: its value is an array, not one value of the type.
+    pub(crate) fn with_target_column<T>(
+        &mut self,
+        schema: &Schema,
+        column: &crate::schema::Column,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let value_type = (!column.is_array())
+            .then(|| crate::translate::schema::composite_type_named(schema, &column.ty_str))
+            .flatten()
+            .cloned();
+        let earlier = std::mem::replace(&mut self.value_target_type, value_type);
+        let result = self.with_target_union_type(schema, &column.ty_str, f);
+        self.value_target_type = earlier;
+        result
+    }
+
+    /// The type that [Self::with_target_column] set, for the expression that
+    /// is the value of the column. A later expression gets `None`.
+    pub(crate) fn take_value_target_type(&mut self) -> Option<Arc<crate::schema::TypeDef>> {
+        self.value_target_type.take()
     }
 
     /// Set the trigger conflict override. When set, all triggers fired from this program
