@@ -27,25 +27,34 @@ impl Dialect for CustomTypesDialect {
     }
 }
 
-fn open_with(path: &str, opts: DatabaseOpts) -> Arc<Database> {
+fn open_dialect(path: &str, opts: DatabaseOpts, dialect: Arc<dyn Dialect>) -> Arc<Database> {
     let io: Arc<dyn IO> = if path == ":memory:" {
         Arc::new(MemoryIO::new())
     } else {
         Arc::new(PlatformIO::new().unwrap())
     };
-    Database::open_file_with_flags(
-        io,
-        path,
-        OpenFlags::default(),
-        opts,
-        None,
-        Arc::new(CustomTypesDialect),
-    )
-    .unwrap()
+    Database::open_file_with_flags(io, path, OpenFlags::default(), opts, None, dialect).unwrap()
+}
+
+fn open_with(path: &str, opts: DatabaseOpts) -> Arc<Database> {
+    open_dialect(path, opts, Arc::new(CustomTypesDialect))
 }
 
 fn open(path: &str) -> Arc<Database> {
     open_with(path, DatabaseOpts::new())
+}
+
+/// A connection to a new database in memory.
+fn memory_conn() -> Arc<Connection> {
+    connect(&open(":memory:"))
+}
+
+/// The path of a database file `name` in a new directory. The directory is
+/// removed when the first value is dropped.
+fn temp_db(name: &str) -> (TempDir, String) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(name).to_str().unwrap().to_string();
+    (dir, path)
 }
 
 fn connect(db: &Arc<Database>) -> Arc<Connection> {
@@ -114,10 +123,11 @@ const ROWS_OF_T: &str = "SELECT id, union_tag(p), hex(p) FROM t ORDER BY id";
 
 const TYPE_OF_PAYLOAD: &str = "SELECT sql FROM __turso_internal_types WHERE name = 'payload'";
 
+const TYPES: &str = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+
 #[test]
 fn add_variant_takes_the_next_position_and_keeps_the_stored_values() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(&conn, PAYLOAD);
     let before = rows(&conn, ROWS_OF_T);
     assert_eq!(before, ["1|n|00020107", "2|s|01021374776F"]);
@@ -182,8 +192,7 @@ fn add_variant_takes_the_next_position_and_keeps_the_stored_values() {
 
 #[test]
 fn add_variant_refuses_what_it_cannot_add() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(&conn, PAYLOAD);
     run(
         &conn,
@@ -197,8 +206,7 @@ fn add_variant_refuses_what_it_cannot_add() {
             "CREATE TYPE far AS STRUCT(o outer_u)",
         ],
     );
-    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
-    let before = rows(&conn, types);
+    let before = rows(&conn, TYPES);
     for (sql, expected) in [
         (
             "ALTER TYPE nosuch ADD VARIANT x INT",
@@ -289,15 +297,14 @@ fn add_variant_refuses_what_it_cannot_add() {
     ] {
         let error = error_of(&conn, sql);
         assert!(error.contains(expected), "{sql}: {error}");
-        assert_eq!(rows(&conn, types), before, "{sql}");
+        assert_eq!(rows(&conn, TYPES), before, "{sql}");
     }
     assert_eq!(rows(&conn, ROWS_OF_T).len(), 2);
 }
 
 #[test]
 fn if_not_exists_adds_only_a_name_that_the_type_does_not_have() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(&conn, PAYLOAD);
     run(
         &conn,
@@ -328,8 +335,7 @@ fn if_not_exists_adds_only_a_name_that_the_type_does_not_have() {
 /// that CREATE TYPE stored with quotes keeps the text that it has.
 #[test]
 fn add_variant_keeps_the_stored_text_of_the_type() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(
         &conn,
         &[
@@ -379,8 +385,7 @@ fn add_variant_keeps_the_stored_text_of_the_type() {
 /// digits and `_`, and the empty name.
 #[test]
 fn add_variant_refuses_a_name_that_is_stored_with_quotes() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(&conn, PAYLOAD);
     let before = rows(&conn, TYPE_OF_PAYLOAD);
     for name in [
@@ -451,10 +456,8 @@ fn add_variant_refuses_a_name_that_is_stored_with_quotes() {
 /// and it must then change the row of the type and not add a second row.
 #[test]
 fn a_quoted_type_name_changes_the_row_of_the_type() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("quoted.db");
-    let path = path.to_str().unwrap();
-    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+    let (_dir, path) = temp_db("quoted.db");
+    let path = path.as_str();
     let payload =
         "payload|CREATE TYPE payload AS UNION(n INT, s TEXT, q1 INT, q2 INT, q3 INT, q4 INT)";
     {
@@ -484,7 +487,7 @@ fn a_quoted_type_name_changes_the_row_of_the_type() {
             let error = error_of(&conn, sql);
             assert!(error.contains("syntax error"), "{sql}: {error}");
         }
-        let stored = rows(&conn, types);
+        let stored = rows(&conn, TYPES);
         assert_eq!(stored.len(), 2, "{stored:?}");
         assert!(
             stored[0].starts_with(
@@ -497,7 +500,7 @@ fn a_quoted_type_name_changes_the_row_of_the_type() {
     }
     let db = open(path);
     let conn = connect(&db);
-    let stored = rows(&conn, types);
+    let stored = rows(&conn, TYPES);
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert_eq!(stored[1], payload);
     assert_eq!(
@@ -512,10 +515,8 @@ fn a_quoted_type_name_changes_the_row_of_the_type() {
 /// stays brings the type back when the database is opened again.
 #[test]
 fn drop_type_with_a_quoted_name_removes_the_row_of_the_type() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("dropped.db");
-    let path = path.to_str().unwrap();
-    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+    let (_dir, path) = temp_db("dropped.db");
+    let path = path.as_str();
     {
         let db = open(path);
         let conn = connect(&db);
@@ -532,16 +533,16 @@ fn drop_type_with_a_quoted_name_removes_the_row_of_the_type() {
                 "DROP DOMAIN \"Positive\"",
             ],
         );
-        assert_eq!(rows(&conn, types), Vec::<String>::new());
+        assert_eq!(rows(&conn, TYPES), Vec::<String>::new());
         conn.close().unwrap();
     }
     // A type that was dropped does not come back.
     let db = open(path);
     let conn = connect(&db);
-    assert_eq!(rows(&conn, types), Vec::<String>::new());
+    assert_eq!(rows(&conn, TYPES), Vec::<String>::new());
     run(&conn, &["CREATE TYPE payload AS UNION(z INT)"]);
     assert_eq!(
-        rows(&conn, types),
+        rows(&conn, TYPES),
         ["payload|CREATE TYPE payload AS UNION(z INT)"]
     );
 }
@@ -551,9 +552,7 @@ fn drop_type_with_a_quoted_name_removes_the_row_of_the_type() {
 /// and DROP TYPE find it by this name, as they did before ADD VARIANT.
 #[test]
 fn a_type_that_was_created_with_a_quoted_name_has_the_quotes_in_its_name() {
-    let db = open(":memory:");
-    let conn = connect(&db);
-    let types = "SELECT name, sql FROM __turso_internal_types";
+    let conn = memory_conn();
     run(&conn, &["CREATE TYPE \"my u\" AS UNION(a INT)"]);
     for sql in [
         "ALTER TYPE \"my u\" ADD VARIANT b INT",
@@ -564,25 +563,16 @@ fn a_type_that_was_created_with_a_quoted_name_has_the_quotes_in_its_name() {
     }
     run(&conn, &["ALTER TYPE \"\"\"my u\"\"\" ADD VARIANT b INT"]);
     assert_eq!(
-        rows(&conn, types),
+        rows(&conn, TYPES),
         ["\"my u\"|CREATE TYPE \"\"\"my u\"\"\" AS UNION(a INT, b INT)"]
     );
     run(&conn, &["DROP TYPE \"\"\"my u\"\"\""]);
-    assert_eq!(rows(&conn, types), Vec::<String>::new());
+    assert_eq!(rows(&conn, TYPES), Vec::<String>::new());
 }
 
 #[test]
 fn sqlite_dialect_refuses_add_variant() {
-    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-    let db = Database::open_file_with_flags(
-        io,
-        ":memory:",
-        OpenFlags::default(),
-        DatabaseOpts::new(),
-        None,
-        Arc::new(SqliteDialect),
-    )
-    .unwrap();
+    let db = open_dialect(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect));
     let conn = connect(&db);
     let error = error_of(&conn, "ALTER TYPE payload ADD VARIANT b BLOB");
     assert!(error.contains("not supported in SQLite mode"), "{error}");
@@ -593,9 +583,8 @@ fn sqlite_dialect_refuses_add_variant() {
 /// compiled again when it next starts.
 #[test]
 fn a_statement_compiled_before_add_variant_knows_the_new_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("statements.db");
-    let db = open(path.to_str().unwrap());
+    let (_dir, path) = temp_db("statements.db");
+    let db = open(&path);
     let conn = connect(&db);
     let other = connect(&db);
     run(&conn, PAYLOAD);
@@ -664,9 +653,8 @@ fn a_statement_compiled_before_add_variant_knows_the_new_variant() {
 /// does not return a wrong name.
 #[test]
 fn a_statement_in_progress_fails_at_a_value_of_the_new_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("in_progress.db");
-    let db = open(path.to_str().unwrap());
+    let (_dir, path) = temp_db("in_progress.db");
+    let db = open(&path);
     let conn = connect(&db);
     let other = connect(&db);
     run(&conn, PAYLOAD);
@@ -708,9 +696,8 @@ fn a_statement_in_progress_fails_at_a_value_of_the_new_variant() {
 
 #[test]
 fn rollback_removes_the_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("rollback.db");
-    let db = open(path.to_str().unwrap());
+    let (_dir, path) = temp_db("rollback.db");
+    let db = open(&path);
     let conn = connect(&db);
     let other = connect(&db);
     run(&conn, PAYLOAD);
@@ -804,9 +791,8 @@ fn rollback_removes_the_variant() {
 
 #[test]
 fn the_variant_is_there_after_the_database_is_opened_again() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("reopen.db");
-    let path = path.to_str().unwrap();
+    let (_dir, path) = temp_db("reopen.db");
+    let path = path.as_str();
     let expected = ["1|n|00020107", "2|s|01021374776F", "3|b|02020E01"];
     {
         let db = open(path);
@@ -846,9 +832,8 @@ fn the_variant_is_there_after_the_database_is_opened_again() {
 
 #[test]
 fn add_variant_works_with_mvcc() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("mvcc.db");
-    let path = path.to_str().unwrap();
+    let (_dir, path) = temp_db("mvcc.db");
+    let path = path.as_str();
     {
         let db = open(path);
         let conn = connect(&db);
@@ -903,89 +888,18 @@ fn add_variant_works_with_mvcc() {
     );
 }
 
-const CHILD_TEST: &str = "alter_type_add_variant::add_variant_child_process";
+const CHILD_TEST: &str = "alter_type_add_variant::run_statements_child_process";
 const CHILD_PATH: &str = "TURSO_ADD_VARIANT_DB_PATH";
+const CHILD_STATEMENTS: &str = "TURSO_ADD_VARIANT_STATEMENTS";
 
 fn multiprocess_opts() -> DatabaseOpts {
     DatabaseOpts::new().with_multiprocess_wal(true)
 }
 
-/// A second process reads a variant that this process added, and this
-/// process reads a variant that the second process added.
-#[test]
-fn another_process_reads_and_adds_a_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("processes.db");
-    let path = path.to_str().unwrap();
-    let db = open_with(path, multiprocess_opts());
-    let conn = connect(&db);
-    run(&conn, PAYLOAD);
-    let tags_sql = "SELECT id, union_tag(p) FROM t ORDER BY id";
-    let mut tags = conn.prepare(tags_sql).unwrap();
-    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s"]);
-    tags.reset().unwrap();
-    run(
-        &conn,
-        &[
-            "ALTER TYPE payload ADD VARIANT b BLOB",
-            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
-        ],
-    );
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg(CHILD_TEST)
-        .arg("--exact")
-        .arg("--nocapture")
-        .env(CHILD_PATH, path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "child process failed: stdout={}; stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    // The statement was compiled before both changes of the type.
-    let expected = ["1|n", "2|s", "3|b", "4|b", "5|c"];
-    assert_eq!(collect(&mut tags).unwrap(), expected);
-    assert_eq!(rows(&conn, tags_sql), expected);
-    assert_eq!(
-        rows(&conn, TYPE_OF_PAYLOAD),
-        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, c TEXT)"]
-    );
-    run(&conn, &["INSERT INTO t VALUES (6, union_value('c', 'z'))"]);
-    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
-}
-
-#[test]
-fn add_variant_child_process() {
-    let Some(path) = std::env::var_os(CHILD_PATH) else {
-        return;
-    };
-    let db = open_with(path.to_str().unwrap(), multiprocess_opts());
-    let conn = connect(&db);
-    assert_eq!(
-        rows(&conn, ROWS_OF_T),
-        ["1|n|00020107", "2|s|01021374776F", "3|b|02020E01"]
-    );
-    run(
-        &conn,
-        &[
-            "INSERT INTO t VALUES (4, union_value('b', x'02'))",
-            "ALTER TYPE payload ADD VARIANT c TEXT",
-            "INSERT INTO t VALUES (5, union_value('c', 'y'))",
-        ],
-    );
-}
-
-const STATEMENTS_CHILD_TEST: &str = "alter_type_add_variant::run_statements_child_process";
-const CHILD_STATEMENTS: &str = "TURSO_ADD_VARIANT_STATEMENTS";
-
 /// Runs `statements`, which have `;` between them, in another process.
 fn run_in_another_process(path: &str, statements: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg(STATEMENTS_CHILD_TEST)
+        .arg(CHILD_TEST)
         .arg("--exact")
         .arg("--nocapture")
         .env(CHILD_PATH, path)
@@ -1000,6 +914,7 @@ fn run_in_another_process(path: &str, statements: &str) {
     );
 }
 
+/// What [run_in_another_process] runs. It does nothing as a test of its own.
 #[test]
 fn run_statements_child_process() {
     let (Some(path), Ok(statements)) = (
@@ -1016,6 +931,53 @@ fn run_statements_child_process() {
     }
 }
 
+/// A second process reads a variant that this process added, and this
+/// process reads a variant that the second process added.
+#[test]
+fn another_process_reads_and_adds_a_variant() {
+    let (_dir, path) = temp_db("processes.db");
+    let path = path.as_str();
+    let db = open_with(path, multiprocess_opts());
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    let tags_sql = "SELECT id, union_tag(p) FROM t ORDER BY id";
+    let mut tags = conn.prepare(tags_sql).unwrap();
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s"]);
+    tags.reset().unwrap();
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+            "CREATE TABLE seen(id, tag, bytes)",
+        ],
+    );
+
+    run_in_another_process(
+        path,
+        "INSERT INTO seen SELECT id, union_tag(p), hex(p) FROM t; \
+         INSERT INTO t VALUES (4, union_value('b', x'02')); \
+         ALTER TYPE payload ADD VARIANT c TEXT; \
+         INSERT INTO t VALUES (5, union_value('c', 'y'))",
+    );
+
+    // What the other process read before it changed the type.
+    assert_eq!(
+        rows(&conn, "SELECT id, tag, bytes FROM seen ORDER BY id"),
+        ["1|n|00020107", "2|s|01021374776F", "3|b|02020E01"]
+    );
+    // The statement was compiled before both changes of the type.
+    let expected = ["1|n", "2|s", "3|b", "4|b", "5|c"];
+    assert_eq!(collect(&mut tags).unwrap(), expected);
+    assert_eq!(rows(&conn, tags_sql), expected);
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, c TEXT)"]
+    );
+    run(&conn, &["INSERT INTO t VALUES (6, union_value('c', 'z'))"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
 /// This process has the schema in memory when another process adds a
 /// variant. A statement that names the new variant does not compile against
 /// that schema, so it fails before it reads the schema cookie. The
@@ -1023,9 +985,8 @@ fn run_statements_child_process() {
 /// as it does for a table that another process made.
 #[test]
 fn a_process_that_was_open_before_names_the_new_variant() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("open_before.db");
-    let path = path.to_str().unwrap();
+    let (_dir, path) = temp_db("open_before.db");
+    let path = path.as_str();
     let db = open_with(path, multiprocess_opts());
     let conn = connect(&db);
     run(&conn, PAYLOAD);
@@ -1169,8 +1130,7 @@ fn tables_of_other_databases_use_the_types_of_the_main_database() {
 /// generated columns, CHECK constraints, views and triggers.
 #[test]
 fn what_uses_the_type_gets_the_variant() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(
         &conn,
         &[
@@ -1273,8 +1233,7 @@ fn what_uses_the_type_gets_the_variant() {
 /// has at most 256 variants.
 #[test]
 fn a_type_takes_256_variants_and_no_more() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     let variants: Vec<String> = (0..254).map(|i| format!("v{i} INT")).collect();
     run(
         &conn,
@@ -1317,8 +1276,7 @@ fn a_type_takes_256_variants_and_no_more() {
 
 #[test]
 fn each_table_that_uses_the_type_gets_the_variant() {
-    let db = open(":memory:");
-    let conn = connect(&db);
+    let conn = memory_conn();
     run(&conn, &["CREATE TYPE payload AS UNION(n INT, s TEXT)"]);
     let tables = 24;
     for i in 0..tables {
