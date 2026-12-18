@@ -13,7 +13,7 @@ use turso_core::{
 };
 use turso_sqlite::SqliteDialect;
 
-struct CustomTypesDialect;
+pub(super) struct CustomTypesDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for CustomTypesDialect {
@@ -71,7 +71,11 @@ impl Type for PayloadParam {
     }
 }
 
-fn open_dialect(path: &str, opts: DatabaseOpts, dialect: Arc<dyn Dialect>) -> Arc<Database> {
+pub(super) fn open_dialect(
+    path: &str,
+    opts: DatabaseOpts,
+    dialect: Arc<dyn Dialect>,
+) -> Arc<Database> {
     let io: Arc<dyn IO> = if path == ":memory:" {
         Arc::new(MemoryIO::new())
     } else {
@@ -80,47 +84,47 @@ fn open_dialect(path: &str, opts: DatabaseOpts, dialect: Arc<dyn Dialect>) -> Ar
     Database::open_file_with_flags(io, path, OpenFlags::default(), opts, None, dialect).unwrap()
 }
 
-fn open_with(path: &str, opts: DatabaseOpts) -> Arc<Database> {
+pub(super) fn open_with(path: &str, opts: DatabaseOpts) -> Arc<Database> {
     open_dialect(path, opts, Arc::new(CustomTypesDialect))
 }
 
-fn open(path: &str) -> Arc<Database> {
+pub(super) fn open(path: &str) -> Arc<Database> {
     open_with(path, DatabaseOpts::new())
 }
 
 /// A connection to a new database in memory.
-fn memory_conn() -> Arc<Connection> {
+pub(super) fn memory_conn() -> Arc<Connection> {
     connect(&open(":memory:"))
 }
 
 /// The path of a database file `name` in a new directory. The directory is
 /// removed when the first value is dropped.
-fn temp_db(name: &str) -> (TempDir, String) {
+pub(super) fn temp_db(name: &str) -> (TempDir, String) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(name).to_str().unwrap().to_string();
     (dir, path)
 }
 
-fn connect(db: &Arc<Database>) -> Arc<Connection> {
+pub(super) fn connect(db: &Arc<Database>) -> Arc<Connection> {
     db.connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
-fn run(conn: &Arc<Connection>, statements: &[&str]) {
+pub(super) fn run(conn: &Arc<Connection>, statements: &[&str]) {
     for sql in statements {
         conn.execute(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
 }
 
-fn error_of(conn: &Arc<Connection>, sql: &str) -> String {
+pub(super) fn error_of(conn: &Arc<Connection>, sql: &str) -> String {
     match try_rows(conn, sql) {
         Ok(rows) => panic!("{sql} did not fail: {rows:?}"),
         Err(error) => error.to_string(),
     }
 }
 
-fn show(value: &Value) -> String {
+pub(super) fn show(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Blob(bytes) => bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
@@ -128,7 +132,7 @@ fn show(value: &Value) -> String {
     }
 }
 
-fn collect(statement: &mut Statement) -> turso_core::Result<Vec<String>> {
+pub(super) fn collect(statement: &mut Statement) -> turso_core::Result<Vec<String>> {
     let mut rows = Vec::new();
     statement.run_with_row_callback(|row| {
         rows.push(row.get_values().map(show).collect::<Vec<_>>().join("|"));
@@ -137,18 +141,18 @@ fn collect(statement: &mut Statement) -> turso_core::Result<Vec<String>> {
     Ok(rows)
 }
 
-fn try_rows(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<Vec<String>> {
+pub(super) fn try_rows(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<Vec<String>> {
     collect(&mut conn.prepare(sql)?)
 }
 
 /// Each row of the result as one text, with `|` between the columns and a
 /// blob in hexadecimal.
-fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+pub(super) fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
     try_rows(conn, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
 /// The next row of a statement that the test steps by hand.
-fn next_row(statement: &mut Statement) -> Option<String> {
+pub(super) fn next_row(statement: &mut Statement) -> Option<String> {
     statement
         .run_one_step_blocking(|| Ok(()), || Ok(()))
         .unwrap()
@@ -167,7 +171,7 @@ const ROWS_OF_T: &str = "SELECT id, union_tag(p), hex(p) FROM t ORDER BY id";
 
 const TYPE_OF_PAYLOAD: &str = "SELECT sql FROM __turso_internal_types WHERE name = 'payload'";
 
-const TYPES: &str = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+pub(super) const TYPES: &str = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
 
 #[test]
 fn add_variant_takes_the_next_position_and_keeps_the_stored_values() {
@@ -958,7 +962,7 @@ const CHILD_TEST: &str = "alter_type_add_variant::run_statements_child_process";
 const CHILD_PATH: &str = "TURSO_ADD_VARIANT_DB_PATH";
 const CHILD_STATEMENTS: &str = "TURSO_ADD_VARIANT_STATEMENTS";
 
-fn multiprocess_opts() -> DatabaseOpts {
+pub(super) fn multiprocess_opts() -> DatabaseOpts {
     DatabaseOpts::new().with_multiprocess_wal(true)
 }
 

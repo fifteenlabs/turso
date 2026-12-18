@@ -3,6 +3,7 @@ mod abandoned_statement_pager;
 mod alloc;
 mod alter_table;
 mod alter_type_add_variant;
+mod alter_type_struct_fields;
 mod assert_details;
 #[macro_use]
 mod assertions;
