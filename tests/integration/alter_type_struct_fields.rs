@@ -256,6 +256,26 @@ fn a_key_that_compares_whole_values_refuses_add_and_drop() {
             ],
             "index k_inner on table k",
         ),
+        // An array of the type.
+        (
+            &["CREATE TABLE k(id INTEGER PRIMARY KEY, ps point[] UNIQUE) STRICT"],
+            "key column ps of table k",
+        ),
+        // A generated column that gives a whole value.
+        (
+            &[
+                "CREATE TYPE u AS UNION(a INT, pt point)",
+                "CREATE TABLE k(id INTEGER PRIMARY KEY, v u, \
+                 g TEXT GENERATED ALWAYS AS (hex(union_extract(v, 'pt'))) VIRTUAL) STRICT",
+                "CREATE INDEX k_g ON k(g)",
+            ],
+            "index k_g on table k",
+        ),
+        (
+            &["CREATE TABLE k(id INTEGER PRIMARY KEY, p point, \
+               g TEXT GENERATED ALWAYS AS (hex(p)) VIRTUAL UNIQUE) STRICT"],
+            "key column g of table k",
+        ),
         // A function of the whole value sees its bytes.
         (
             &[
