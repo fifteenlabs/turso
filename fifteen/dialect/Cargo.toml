@@ -1,0 +1,29 @@
+[package]
+name = "turso_fifteen"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The SQLite frontend of Turso with custom types"
+
+[lib]
+path = "lib.rs"
+
+[features]
+fts = ["turso_sqlite/fts"]
+
+[dependencies]
+turso_core = { path = "../../core", version = "0.9.0-pre.10", default-features = false, features = ["fs"] }
+turso_sqlite = { path = "../../sqlite/frontend", version = "0.9.0-pre.10" }
+turso_macros = { workspace = true }
+chrono = { workspace = true, default-features = false }
+
+[dev-dependencies]
+turso = { workspace = true, features = ["fts"] }
+turso_core = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

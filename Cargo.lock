@@ -7412,6 +7412,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_fifteen"
+version = "0.9.0-pre.10"
+dependencies = [
+ "chrono",
+ "tempfile",
+ "tokio",
+ "turso",
+ "turso_core",
+ "turso_macros",
+ "turso_sqlite",
+]
+
+[[package]]
 name = "turso_macros"
 version = "0.9.0-pre.10"
 dependencies = [
