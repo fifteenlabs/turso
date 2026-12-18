@@ -42,6 +42,9 @@ The dialect turns on the custom types of the engine:
 - `CREATE DOMAIN`, `DROP TYPE` and `DROP DOMAIN`.
 - Array types (`integer[]`), `ARRAY[...]` and the array functions.
 - `ALTER TYPE name ADD VARIANT`, which this fork adds. See the next section.
+- `ALTER TYPE name ADD FIELD`, `DROP FIELD`, `RENAME FIELD` and `ALTER
+  FIELD ... TYPE` for a struct type, and `struct_set()`, which this fork
+  adds. See "Changing the fields of a struct type".
 
 It also registers the built-in types that the SQLite frontend had, for the
 columns of STRICT tables:
@@ -241,6 +244,307 @@ The statement works in WAL mode, with the multi-process WAL and with MVCC
 The PostgreSQL frontend has its own parser, which does not know the
 statement: it is a syntax error there. PostgreSQL has no union types.
 `ALTER TYPE ... ADD VALUE` for an enum type is not changed.
+
+## Changing the fields of a struct type
+
+```sql
+ALTER TYPE name ADD FIELD [IF NOT EXISTS] field type;
+ALTER TYPE name DROP FIELD [IF EXISTS] field;
+ALTER TYPE name RENAME FIELD field TO new_name;
+ALTER TYPE name ALTER FIELD field TYPE type;
+
+struct_set(value, 'field', new_value)
+```
+
+```sql
+CREATE TYPE telegram_id AS STRUCT(chat_id BIGINT, username TEXT, photo_id TEXT);
+CREATE TABLE contacts(id INTEGER PRIMARY KEY, tg telegram_id) STRICT;
+INSERT INTO contacts VALUES (1, struct_pack(7, 'alice', 'p1'));
+
+ALTER TYPE telegram_id ADD FIELD access_hash BIGINT;
+UPDATE contacts SET tg = struct_set(tg, 'access_hash', 42) WHERE id = 1;
+ALTER TYPE telegram_id RENAME FIELD username TO handle;
+ALTER TYPE telegram_id DROP FIELD photo_id;
+SELECT tg.chat_id, tg.handle, tg.access_hash FROM contacts;   -- 7|alice|42
+```
+
+### No table is written again
+
+A value of a struct type is a record, as a row of a table is: a header with
+the kind and the size of each value, and then the values. An expression
+reads a field by the position that the field has in the type, and a
+position that a stored value does not have reads NULL.
+
+So each of the four statements writes the row of the type in the table of
+types and the schema cookie, and no page of a table or of an index:
+
+- `ADD FIELD` puts the field after the last position. Each value that was
+  stored before reads NULL for it. There is no `FIRST`, `BEFORE` or `AFTER`,
+  no `DEFAULT` and no `NOT NULL`: the stored values have no such field, and
+  they are not written again.
+- `DROP FIELD` leaves the position of the field in the type. The stored
+  statement of the type has `DROPPED` there, with no name and no type:
+  `CREATE TYPE telegram_id AS STRUCT (chat_id BIGINT, handle TEXT, DROPPED,
+  access_hash BIGINT)`. No name reads the position. A field that is added
+  later takes a new position, also when it has the name of the dropped
+  field, so it never reads the bytes of the dropped field.
+- `RENAME FIELD` keeps the position.
+- `ALTER FIELD ... TYPE` changes the name of the type only. See below.
+
+On the shape of the application (a union of 19 struct types in 24 tables
+with indexes on fields of the variants, 4864 rows in one of them), each
+statement took about 1 ms, wrote 3 pages to the write-ahead log, and changed
+pages 1 to 3 of the 199 pages of the file. The size of the file did not
+change. The test `a_struct_in_a_union_changes_its_fields_without_a_rewrite`
+measures this, and `STRUCT_FIELDS_ROWS` gives it more rows.
+
+### The place of a dropped field
+
+A dropped field costs space in two ways.
+
+- A value that is written after the drop has NULL at the position: one byte
+  in the header of the value, and no byte of data.
+- A value that was stored before the drop keeps the bytes of the field.
+  Nothing reads them, and `struct_set()` copies them as they are.
+
+To take the bytes back, set the field to NULL before it is dropped, and run
+`VACUUM` when the space is to go back to the file system:
+
+```sql
+UPDATE contacts SET tg = struct_set(tg, 'photo_id', NULL);
+ALTER TYPE telegram_id DROP FIELD photo_id;
+```
+
+The position itself stays for the life of the type. Only a new type and a
+copy of the tables, as a migration did before these statements, takes it
+away.
+
+`CREATE TYPE` takes `DROPPED` in the field list of a struct type, so that a
+new database can get a type with the positions that an old database has. A
+field can have the name `dropped`: a field has a type after its name. A
+struct type must have one field that is not dropped, and a union type takes
+no `DROPPED`.
+
+A build of the engine without these statements does not open a database
+that has a dropped field. It fails when it reads the schema, with
+`malformed database schema - invalid type sql: CREATE TYPE ... (..., DROPPED)`,
+and reads and writes nothing. A database that only got fields with `ADD
+FIELD`, or had fields renamed, opens with such a build: it sees the new
+fields as usual fields.
+
+### How a statement writes a value of a type that has a dropped field
+
+`struct_pack()` puts its values at the positions 0, 1, 2 and so on, and it
+does not know the type. A statement that writes each field of `(chat_id,
+DROPPED, access_hash)` gives a value for each position, with NULL at the
+position of the dropped field:
+
+```sql
+INSERT INTO contacts VALUES (2, struct_pack(8, 'bob', NULL, 43));
+```
+
+Where the statement writes `struct_pack()` to a column of a struct or union
+type, the statement is checked when it is compiled:
+
+| The statement has | Result |
+|-------------------|--------|
+| more values than the type has positions | `struct_pack() has 5 values, and type t has 4 positions (1 of them of a dropped field)` |
+| a value other than the word NULL at the position of a dropped field | `value 3 of struct_pack() is at the position of a dropped field of type t: write NULL there, so that each value after it is at the position of its field` |
+| fewer values than positions | accepted: the fields that have no value read NULL |
+
+More values than positions were never right: a later `ADD FIELD` would read
+the extra value as the value of the new field. Fewer values stay accepted,
+because that is what each statement has that was written before an `ADD
+FIELD`. The check finds a writer that was not changed after a `DROP FIELD`:
+its statement has a value at the position of the dropped field, so it fails
+when it is compiled, also when it was prepared before the drop.
+
+The check reads `struct_pack()` where it is the value of the column, a
+field of such a value, the value of `union_value()`, the new value of
+`struct_set()`, and a branch of `CASE`, `coalesce()` or `ifnull()`. It does
+not see:
+
+- a value that is bound as bytes, as diesel binds a struct or a union;
+- a row of a `VALUES` clause that has more than one row, and `INSERT ...
+  SELECT`;
+- a value for an array column.
+
+The engine stores such a value as it is, and does not check its length or
+the kinds of its values against the type. A program that makes the bytes
+itself must write NULL at the position of each dropped field.
+
+`struct_set(value, 'field', new_value)` names the field, so it needs no
+care for positions. It gives a copy of `value` with `new_value` at the
+position of the field. The other values keep their bytes, the ones of
+dropped fields too. A value that is too short to have the field gets NULL
+at each position before it. For a `value` that is NULL the result is NULL.
+`value` is a column of a struct type, or `union_extract()`,
+`struct_extract()`, `column.field` or `struct_set()` that gives a struct:
+
+```sql
+-- a struct that is a field of a struct
+UPDATE t SET o = struct_set(o, 'inner', struct_set(o.inner, 'x', 1));
+-- a struct that is a variant of a union
+UPDATE contacts SET social = union_value('telegram',
+    struct_set(union_extract(social, 'telegram'), 'access_hash', 42))
+WHERE union_tag(social) = 'telegram';
+```
+
+`struct_set(struct_pack(...), ...)` fails: `struct_pack()` alone has no
+type. Bytes that are not a record give an error.
+
+### A key that compares whole values
+
+The engine compares two values of a struct or union type by their bytes.
+After `ADD FIELD`, the value `(7, 'alice')` that was stored before has two
+values in its record, and the same value that is written with
+`struct_pack(7, 'alice', NULL)` has three. After `DROP FIELD`, the old value
+still has the bytes of the dropped field. A key would take both forms as two
+keys: a `UNIQUE` column would hold the value twice, and a look-up with a
+value of the new form would not find the row of the old form.
+
+So `ADD FIELD` and `DROP FIELD` are refused when a key compares whole values
+of the type, or of a type that holds it as a field, as a variant or as the
+base of a domain:
+
+- a `PRIMARY KEY` or `UNIQUE` column of such a type;
+- an index whose key gives or uses such a value, as
+  `union_extract(social, 'telegram')`, `struct_extract(o, 'inner')` or
+  `hex(tg)`, and a partial index whose `WHERE` uses one.
+
+The error names the key: `cannot add a field to type telegram_id: key column
+tg of table k compares whole values of the type, ...`. Tables of attached
+databases and of the temporary database count.
+
+A key that takes a field out of the value is not such a key, because a
+field reads the same from each form: `struct_extract(tg, 'chat_id')`,
+`union_tag(social)`, `struct_extract(union_extract(social, 'telegram'),
+'chat_id')`, and `tg IS NULL`. These are the keys to use for a struct.
+
+`RENAME FIELD` and `ALTER FIELD ... TYPE` change no bytes and are not
+refused for a key.
+
+The same care is needed outside a key: `WHERE tg = struct_pack(7, 'alice')`
+compares bytes too, so after `ADD FIELD` or `DROP FIELD` compare fields and
+not whole values. `GROUP BY` and `DISTINCT` on a column of the type see the
+two forms as two values.
+
+### A stored expression that names the field
+
+An index, a CHECK constraint, a generated column, a view and a trigger
+store their expressions as text. One that names the field does not compile
+after the field has another name or none, and the table of an index or of a
+CHECK then takes no write. So `DROP FIELD` and `RENAME FIELD` are refused
+when a stored expression names the field: `cannot rename field chat_id of
+type telegram_id: index contacts_chat depends on it`. Drop the index, the
+view or the trigger first and make it again after the change.
+
+- The keys and the `WHERE` of an index, a CHECK constraint, the expression
+  of a generated column and a column default are checked with the types of
+  their parts. A field of the same name of another struct type is not the
+  field, and it refuses nothing.
+- The body of a view, of a trigger and of a policy, and the CHECK of a
+  domain, are checked by the name of the field only: they read several
+  tables under other names, which only the binder resolves. They refuse the
+  change of each field of this name, of any struct type, also where
+  `table.column` is written with the name. In 79 000 random statements of
+  the fuzz test, 186 changes of 9 000 were refused for this reason alone.
+
+### ALTER FIELD ... TYPE
+
+The engine does not change a value to the type of its field, when it stores
+the value or when it reads it: the type of a field is a name. So the
+statement only gives the field a type that stores the same kind of value:
+`INT`, `INTEGER` and a type or domain over an integer are one kind, and so
+are the ones over `REAL`, over `TEXT`, over `BLOB` and over `ANY`. It is for
+a field that gets a domain, or loses one.
+
+Each other change is refused, with the way to do it:
+
+```sql
+ALTER TYPE telegram_id ADD FIELD chat_id_text TEXT;
+UPDATE contacts SET tg = struct_set(tg, 'chat_id_text', CAST(tg.chat_id AS TEXT));
+ALTER TYPE telegram_id DROP FIELD chat_id;
+ALTER TYPE telegram_id RENAME FIELD chat_id_text TO chat_id;
+```
+
+A field of a struct or union type, and a change to one, are refused too.
+
+### What the statements refuse
+
+| Statement | Error |
+|-----------|-------|
+| the type does not exist | `no such type: name` |
+| the type is built in | `cannot alter built-in type: name` |
+| the type is a union, an enum or a domain | `cannot change a field of type name: it is a union, not a struct` |
+| `ADD FIELD`: the type has a field of this name | `field f of type name already exists` |
+| `ADD FIELD`, `RENAME FIELD ... TO`: the name is a keyword, needs quotes or is empty | `cannot name a field "f" in type name: the name is a keyword or needs quotes, and the field would have the quotes in its name` |
+| `ADD FIELD`, `ALTER FIELD`: the type of the field does not exist | `unknown datatype for field f of type name: "t"` |
+| `ADD FIELD`, `ALTER FIELD`: the type has a size or is an array | `the type of field f cannot have parameters`, `... cannot be an array` |
+| `ADD FIELD`: the type of the field holds the struct type itself | `the type of field f cannot hold a value of type name itself` |
+| `ADD FIELD ... FIRST`, `BEFORE`, `AFTER` | `ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE and AFTER are not supported` |
+| `ADD FIELD ... DEFAULT`, `NOT NULL`, a constraint | `a field of a struct type cannot have a DEFAULT: ...` |
+| `ADD FIELD`, `DROP FIELD`: a key compares whole values | `cannot add a field to type name: key column c of table t compares whole values of the type, ...` |
+| `DROP FIELD`, `RENAME FIELD`, `ALTER FIELD`: no such field | `no such field f in type name` |
+| `DROP FIELD`: the last field of the type | `cannot drop field f of type name: it is the only field of the type` |
+| `DROP FIELD`, `RENAME FIELD`: a stored expression names the field | `cannot drop field f of type name: index i depends on it` |
+| `RENAME FIELD`: the type has a field of the new name | `field f of type name already exists` |
+| `ALTER FIELD`: the new type stores another kind of value | `cannot change the type of field f of type name from INT to TEXT: ...` |
+
+With `IF NOT EXISTS`, `ADD FIELD` does nothing when the type has a field of
+this name. With `IF EXISTS`, `DROP FIELD` does nothing when it has none. The
+names of fields are compared without their case and without their quotes.
+
+`CREATE TYPE` stores a field whose name is a keyword with quotes, and such a
+field then has the quotes in its name: `struct_extract(c, '"key"')` finds
+it, and `c.key` does not. `RENAME FIELD "key" TO k` gives it a usual name.
+`DROP FIELD` and `ALTER FIELD` find such a field by its name without the
+quotes.
+
+### Transactions, prepared statements, other processes
+
+All of this is as for `ADD VARIANT`. The statements are a part of their
+transaction, and `ROLLBACK` and `ROLLBACK TO` give the fields back, in WAL
+mode, with the multi-process WAL and with MVCC. Of two `BEGIN CONCURRENT`
+transactions that change one type, one commits.
+
+Each statement changes the schema cookie, so each prepared statement is
+compiled again when it next starts. A statement that has returned some of
+its rows goes on with the positions that it was compiled with, and they are
+still right, because no position moves.
+
+A process that has the database open reads the schema again when its
+statement names a field that another process added or renamed, or has a
+`struct_pack()` with a value for the new field. In a transaction that has
+read or written, such a statement fails until the transaction ends.
+
+The types are the types of the main database. The statements have no
+`database.` before the name of the type, and a table of an attached or of
+the temporary database that uses the type gets the change with it.
+
+The PostgreSQL frontend has its own parser, which does not know the
+statements.
+
+### What diesel and the application change
+
+- `union/wire.rs` of diesel refuses a record that has not as many values as
+  the Rust struct has fields (`DecodeError::FieldCount`). With `ADD FIELD`,
+  a stored value is shorter than the type. The decoder must read a field of
+  the type `Option<T>` that the record does not have as `None`, and may
+  refuse a missing field of another type.
+- A Rust struct for a type that has a dropped field needs a mark for the
+  position, which the encoder writes as NULL and the decoder skips. The DDL
+  that diesel writes for the type then has `DROPPED` at that position, and
+  the check of the declared types against the catalog compares it.
+- A new field of the Rust struct must be `Option<T>` and come last, and its
+  migration is `ALTER TYPE ... ADD FIELD`, not a new type and a copy of the
+  tables.
+- The migration tool reads the declared types from `CREATE TYPE` only. It
+  must apply `ALTER TYPE` to them, or read the types from the catalog after
+  the migrations ran.
+- Do not make a struct, or a union that holds one, a `PRIMARY KEY` or
+  `UNIQUE` column, when the struct can get or lose a field. Index its
+  fields.
 
 ## Known differences from the old SQLite frontend
 
