@@ -27,14 +27,14 @@ use crate::schema::type_key::display_name_of_key;
 use crate::schema::{type_registry_key, Column, Schema, Table, TypeDef};
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::WalkControl;
+use crate::translate::expr::{FieldToDrop, WalkControl};
 use crate::translate::ProgramBuilder;
 use crate::util::{
     column_declared_type, dequote, quote_identifier, walk_expr_with_subqueries,
     walk_schema_expressions, SchemaExprOwner,
 };
 use crate::{ast, bail_parse_error, Connection, LimboError, Result, MAIN_DB_ID};
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 /// Whether `body` is a change of a field of a struct type.
 pub(super) fn is_field_change(body: &ast::AlterTypeBody) -> bool {
@@ -106,6 +106,10 @@ pub(super) fn translate(
         _ => unreachable!("is_field_change is true for the body"),
     };
     if !is_changed {
+        // IF EXISTS or IF NOT EXISTS found nothing to do in the schema that
+        // this connection has. The statement still reads the database, so
+        // that it is compiled again when another process changed the type.
+        program.begin_read_operation()?;
         return Ok(());
     }
     // The type is stored as the syntax tree writes it. It then reads
@@ -227,7 +231,7 @@ fn drop_field(
         if if_exists {
             return Ok(false);
         }
-        bail_parse_error!("no such field {name} in type {}", target.shown);
+        bail_parse_error!("no such field '{name}' in type {}", target.shown);
     };
     if fields.iter().filter(|field| !field.is_dropped()).count() == 1 {
         bail_parse_error!(
@@ -238,6 +242,18 @@ fn drop_field(
     if let Some(owner) = find_field_dependent(resolver, type_def, at)? {
         bail_parse_error!(
             "cannot drop field {name} of type {}: {owner} depends on it",
+            target.shown
+        );
+    }
+    let to_drop = FieldToDrop {
+        type_key: &target.type_key,
+        position: at,
+    };
+    if let Some(owner) = find_value_at_position(resolver, &to_drop)? {
+        bail_parse_error!(
+            "cannot drop field {name} of type {}: {owner} writes a struct_pack() that has a \
+             value at the position of the field, and each statement that runs it would fail. \
+             Write NULL at that position first, or name the fields with struct_set()",
             target.shown
         );
     }
@@ -263,7 +279,7 @@ fn rename_field(
     resolver: &Resolver,
 ) -> Result<bool> {
     let Some(at) = position_of(fields, from.as_str()) else {
-        bail_parse_error!("no such field {} in type {}", from.as_str(), target.shown);
+        bail_parse_error!("no such field '{}' in type {}", from.as_str(), target.shown);
     };
     if position_of(fields, to.as_str()).is_some_and(|other| other != at) {
         bail_parse_error!(
@@ -297,7 +313,7 @@ fn alter_field_type(
 ) -> Result<bool> {
     let name = name.as_str();
     let Some(at) = position_of(fields, name) else {
-        bail_parse_error!("no such field {name} in type {}", target.shown);
+        bail_parse_error!("no such field '{name}' in type {}", target.shown);
     };
     if field_type.size.is_some() {
         bail_parse_error!(
@@ -314,6 +330,26 @@ fn alter_field_type(
     let schema = resolver.schema();
     let old_name = column_declared_type(&fields[at].field_type.name);
     let new_name = column_declared_type(&field_type.name);
+    if let Some(new_type) = schema.type_registry().get(&type_registry_key(&new_name)) {
+        // An enum has only its labels and a domain has its CHECK, and the
+        // stored values were not checked against either.
+        let kind = if new_type.is_domain {
+            Some("a domain")
+        } else if new_type.enum_values().is_some() {
+            Some("an enum")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            bail_parse_error!(
+                "cannot change the type of field {name} of type {} from {old_name} to \
+                 {new_name}: {new_name} is {kind}, and the stored values are not checked \
+                 against it. Add a field of the new type with ADD FIELD, copy the values with \
+                 UPDATE and struct_set(), then drop this field with DROP FIELD",
+                target.shown
+            );
+        }
+    }
     let Some(new_class) = storage_class(schema, &new_name)? else {
         if schema
             .type_registry()
@@ -437,6 +473,27 @@ fn is_function(name: &str, expected: &str) -> bool {
     name.eq_ignore_ascii_case(expected)
 }
 
+/// Whether `expr` is the literal NULL, also in parentheses.
+fn is_null_literal(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(ast::Literal::Null) => true,
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => is_null_literal(&exprs[0]),
+        _ => false,
+    }
+}
+
+/// What an expression does with a value of a struct or union type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It uses the bytes of the value: as a key, or as the argument of a
+    /// function that is not one of the two below.
+    Whole,
+    /// It takes a field, a variant or the name of the variant out of it.
+    Member,
+    /// It tests it for NULL.
+    NullTest,
+}
+
 /// The expressions that the schema stores for one table, as they are written:
 /// the keys and the WHERE clause of an index, a CHECK constraint, and the
 /// expression of a generated column. Such an expression names only the
@@ -533,39 +590,78 @@ impl<'a> TableExprs<'a> {
         }
     }
 
-    /// Whether `expr` uses a whole value of a type for which `holds` is
-    /// true: it does something else with the value than to take a field, a
-    /// variant or the name of the variant out of it, or to test it for NULL.
-    /// Those give the same answer for each stored form of a value. Each
-    /// other use, as a key or as the argument of a function, can see the
-    /// bytes of the value.
-    fn uses_whole_value(&self, expr: &ast::Expr, holds: &dyn Fn(&TypeDef) -> bool) -> Result<bool> {
-        // The values that an expression only looks into.
-        let mut looked_into: FxHashSet<*const ast::Expr> = FxHashSet::default();
-        walk_expr_with_subqueries(expr, &mut |expr| {
+    /// The column that `expr` is: `column`, or `table.column`.
+    fn column_of(&self, expr: &ast::Expr) -> Option<&'a Column> {
+        match expr {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => self.column(name.as_str()),
+            ast::Expr::Qualified(first, second) => {
+                if self.column(first.as_str()).is_none() && self.is_table_name(first.as_str()) {
+                    self.column(second.as_str())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` uses a whole value of a type for which `holds` is true
+    /// of the name of the type: it does something else with the value than
+    /// to take a field, a variant or the name of the variant out of it, or
+    /// to test it for NULL. Those give the same answer for each stored form
+    /// of a value. Each other use, as a key or as the argument of a
+    /// function, can see the bytes of the value.
+    ///
+    /// A column of arrays whose elements hold the type is used whole
+    /// wherever it is named, but in a test for NULL: no expression takes a
+    /// field out of an element without the bytes of the element. A generated
+    /// column is what its expression is, so a name of one is checked as its
+    /// expression.
+    fn uses_whole_value(&self, expr: &ast::Expr, holds: &dyn Fn(&str) -> bool) -> Result<bool> {
+        self.uses_whole_value_as(expr, holds, Use::Whole, 0)
+    }
+
+    fn uses_whole_value_as(
+        &self,
+        root: &ast::Expr,
+        holds: &dyn Fn(&str) -> bool,
+        use_of_root: Use,
+        depth: usize,
+    ) -> Result<bool> {
+        // A generated column cannot name itself, so only a damaged schema
+        // has a chain this long. Such a schema gets the safe answer.
+        if depth > 32 {
+            return Ok(true);
+        }
+        // What the expression does with each value that it only looks into.
+        let mut uses: FxHashMap<*const ast::Expr, Use> = FxHashMap::default();
+        if use_of_root != Use::Whole {
+            uses.insert(root as *const ast::Expr, use_of_root);
+        }
+        // The walk visits an expression before its parts, so the use of an
+        // expression is known when its parts get theirs.
+        walk_expr_with_subqueries(root, &mut |expr| {
+            let own_use = uses.get(&(expr as *const ast::Expr)).copied();
             match expr {
                 ast::Expr::IsNull(operand) | ast::Expr::NotNull(operand) => {
-                    looked_into.insert(&**operand as *const ast::Expr);
+                    uses.insert(&**operand as *const ast::Expr, Use::NullTest);
                 }
                 // `v IS NULL` and `v IS NOT NULL` are written with a literal.
                 ast::Expr::Binary(lhs, ast::Operator::Is | ast::Operator::IsNot, rhs) => {
-                    let is_null =
-                        |side: &ast::Expr| matches!(side, ast::Expr::Literal(ast::Literal::Null));
-                    if is_null(rhs) {
-                        looked_into.insert(&**lhs as *const ast::Expr);
+                    if is_null_literal(rhs) {
+                        uses.insert(&**lhs as *const ast::Expr, Use::NullTest);
                     }
-                    if is_null(lhs) {
-                        looked_into.insert(&**rhs as *const ast::Expr);
+                    if is_null_literal(lhs) {
+                        uses.insert(&**rhs as *const ast::Expr, Use::NullTest);
                     }
                 }
                 ast::Expr::FieldAccess { base, .. } => {
-                    looked_into.insert(&**base as *const ast::Expr);
+                    uses.insert(&**base as *const ast::Expr, Use::Member);
                 }
                 ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
-                    // The parentheses are the value. The check below reads
-                    // the type of the expression in them.
-                    if looked_into.contains(&(expr as *const ast::Expr)) {
-                        looked_into.insert(&*exprs[0] as *const ast::Expr);
+                    // The parentheses are the value.
+                    if let Some(own_use) = own_use {
+                        uses.insert(&*exprs[0] as *const ast::Expr, own_use);
                     }
                 }
                 _ => {
@@ -574,7 +670,15 @@ impl<'a> TableExprs<'a> {
                             .iter()
                             .any(|function| is_function(name, function));
                         if looks_into && !args.is_empty() {
-                            looked_into.insert(&*args[0] as *const ast::Expr);
+                            uses.insert(&*args[0] as *const ast::Expr, Use::Member);
+                        }
+                        // struct_set() copies the value that it changes. When
+                        // only a field of the copy is read, only a field of
+                        // that value is.
+                        if is_function(name, "struct_set") && args.len() == 3 {
+                            if let Some(own_use) = own_use {
+                                uses.insert(&*args[0] as *const ast::Expr, own_use);
+                            }
                         }
                     }
                 }
@@ -582,20 +686,54 @@ impl<'a> TableExprs<'a> {
             Ok(WalkControl::Continue)
         })?;
         let mut is_used = false;
-        walk_expr_with_subqueries(expr, &mut |expr| {
-            let is_inner_of_parentheses_only =
+        let mut generated: Vec<(&'a ast::Expr, Use)> = Vec::new();
+        walk_expr_with_subqueries(root, &mut |expr| {
+            let is_parentheses =
                 matches!(expr, ast::Expr::Parenthesized(exprs) if exprs.len() == 1);
-            if !is_inner_of_parentheses_only
-                && !looked_into.contains(&(expr as *const ast::Expr))
+            if is_parentheses {
+                return Ok(WalkControl::Continue);
+            }
+            let own_use = uses
+                .get(&(expr as *const ast::Expr))
+                .copied()
+                .unwrap_or(Use::Whole);
+            if own_use == Use::Whole
                 && self
                     .composite_type(expr)
-                    .is_some_and(|type_def| holds(type_def))
+                    .is_some_and(|type_def| holds(type_def.stored_name()))
             {
                 is_used = true;
             }
+            if let Some(column) = self.column_of(expr) {
+                if column.is_array() && own_use != Use::NullTest && holds(&column.ty_str) {
+                    is_used = true;
+                }
+                if let Some(generated_expr) = column.generated_expr() {
+                    generated.push((generated_expr, own_use));
+                }
+            }
             Ok(WalkControl::Continue)
         })?;
+        for (generated_expr, use_of_column) in generated {
+            if is_used {
+                break;
+            }
+            is_used = self.uses_whole_value_as(generated_expr, holds, use_of_column, depth + 1)?;
+        }
         Ok(is_used)
+    }
+
+    /// Whether a key on `column` compares whole values of a type for which
+    /// `holds` is true: the column has such a type, or it is a generated
+    /// column whose expression uses such a value.
+    fn key_column_holds(&self, column: &Column, holds: &dyn Fn(&str) -> bool) -> Result<bool> {
+        if holds(&column.ty_str) {
+            return Ok(true);
+        }
+        match column.generated_expr() {
+            Some(expr) => self.uses_whole_value(expr, holds),
+            None => Ok(false),
+        }
     }
 
     /// Whether `expr` itself, and not a part of it, names the field `field`
@@ -756,6 +894,154 @@ fn find_field_dependent(
     })
 }
 
+/// Describes the first statement that the schema stores, in any database,
+/// which writes a `struct_pack()` that is accepted now and is refused after
+/// the field `to_drop` is dropped: it has a value other than NULL at the
+/// position of the field. Such a statement is the DEFAULT of a column, and an
+/// INSERT or an UPDATE in the body of a trigger. The check is the one that a
+/// statement gets when it is compiled (see
+/// `translate::expr::struct_value_check`), so it sees what that one sees.
+fn find_value_at_position(resolver: &Resolver, to_drop: &FieldToDrop) -> Result<Option<String>> {
+    let types = resolver.schema();
+    let is_refused = |expr: &ast::Expr, column: &Column| {
+        crate::translate::expr::is_refused_after_drop(expr, column, types, to_drop)
+    };
+    find_in_any_database(resolver, |schema| {
+        // The table that a statement in the body of a trigger writes: one
+        // of the database of the trigger, or one of the main database.
+        let table_named = |name: &str| -> Option<Arc<Table>> {
+            [schema, types].into_iter().find_map(|schema| {
+                schema
+                    .namespace_ids()
+                    .find_map(|namespace| schema.get_table(namespace, name))
+            })
+        };
+        for namespace in schema.namespace_ids() {
+            for table in schema.tables(namespace) {
+                for column in table.columns() {
+                    if column
+                        .default
+                        .as_deref()
+                        .is_some_and(|default| is_refused(default, column))
+                    {
+                        return Ok(Some(format!(
+                            "the DEFAULT of column {} of table {}",
+                            column.name.as_str(),
+                            table.legacy_name()
+                        )));
+                    }
+                }
+            }
+            for trigger in schema.triggers(namespace) {
+                let is_refused_in = |table_name: &str, sets: &[ast::Set]| {
+                    let Some(table) = table_named(table_name) else {
+                        return false;
+                    };
+                    let exprs = TableExprs {
+                        types,
+                        table: table.as_ref(),
+                    };
+                    sets.iter().any(|set| {
+                        written_values(set).into_iter().any(|(name, value)| {
+                            exprs
+                                .column(name)
+                                .is_some_and(|column| is_refused(value, column))
+                        })
+                    })
+                };
+                let is_refused = trigger.commands.iter().any(|command| match command {
+                    ast::TriggerCmd::Update { tbl_name, sets, .. } => {
+                        is_refused_in(tbl_name.as_str(), sets)
+                    }
+                    ast::TriggerCmd::Insert {
+                        tbl_name,
+                        col_names,
+                        select,
+                        upsert,
+                        ..
+                    } => {
+                        let mut upserts = std::iter::successors(upsert.as_deref(), |upsert| {
+                            upsert.next.as_deref()
+                        });
+                        let is_refused_in_upsert = upserts.any(|upsert| match &upsert.do_clause {
+                            ast::UpsertDo::Set { sets, .. } => {
+                                is_refused_in(tbl_name.as_str(), sets)
+                            }
+                            ast::UpsertDo::Nothing => false,
+                        });
+                        is_refused_in_upsert
+                            || table_named(tbl_name.as_str()).is_some_and(|table| {
+                                inserted_values(table.as_ref(), col_names, select)
+                                    .into_iter()
+                                    .any(|(column, value)| is_refused(value, column))
+                            })
+                    }
+                    ast::TriggerCmd::Delete { .. } | ast::TriggerCmd::Select(_) => false,
+                });
+                if is_refused {
+                    return Ok(Some(format!("trigger {}", trigger.name)));
+                }
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// The column names and the values of one assignment of `SET`. `(a, b) =
+/// (1, 2)` has a value for each of its names.
+fn written_values(set: &ast::Set) -> Vec<(&str, &ast::Expr)> {
+    match (set.col_names.as_slice(), &*set.expr) {
+        ([name], value) => vec![(name.as_str(), value)],
+        (names, ast::Expr::Parenthesized(values)) if names.len() == values.len() => names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| (name.as_str(), &**value))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The columns and the values of an INSERT that has one row of `VALUES`. An
+/// INSERT without a list of columns writes the columns of the table in their
+/// order, without the hidden and the generated ones.
+fn inserted_values<'a>(
+    table: &'a Table,
+    col_names: &[ast::Name],
+    select: &'a ast::Select,
+) -> Vec<(&'a Column, &'a ast::Expr)> {
+    let ast::OneSelect::Values(rows) = &select.body.select else {
+        return Vec::new();
+    };
+    let ([row], true) = (rows.as_slice(), select.body.compounds.is_empty()) else {
+        return Vec::new();
+    };
+    let columns: Vec<&Column> = if col_names.is_empty() {
+        table
+            .columns()
+            .iter()
+            .filter(|column| !column.hidden() && !column.is_generated())
+            .collect()
+    } else {
+        col_names
+            .iter()
+            .filter_map(|name| {
+                table
+                    .columns()
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(name.as_str()))
+            })
+            .collect()
+    };
+    if columns.len() != row.len() {
+        return Vec::new();
+    }
+    columns
+        .into_iter()
+        .zip(row)
+        .map(|(column, value)| (column, &**value))
+        .collect()
+}
+
 /// Describes the first key, in any database, that compares whole values of
 /// the struct type `type_key`, or of a type that holds a value of it: a
 /// PRIMARY KEY or UNIQUE column, a column of an index, an index key that is
@@ -768,23 +1054,13 @@ fn find_field_dependent(
 fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<String>> {
     let types = resolver.schema();
     let holds_named = |declared: &str| type_holds_type(types, declared, type_key);
-    let holds = |type_def: &TypeDef| holds_named(type_def.stored_name());
+    let holds = |declared: &str| holds_named(declared);
     find_in_any_database(resolver, |schema| {
         for namespace in schema.namespace_ids() {
             for table in schema.tables(namespace) {
                 let exprs = TableExprs {
                     types,
                     table: table.as_ref(),
-                };
-                // The values of the column, as a key sees them.
-                let column_holds = |column: &Column| -> Result<bool> {
-                    if holds_named(&column.ty_str) {
-                        return Ok(true);
-                    }
-                    match column.generated_expr() {
-                        Some(expr) => exprs.uses_whole_value(expr, &holds),
-                        None => Ok(false),
-                    }
                 };
                 for column in table.columns() {
                     let is_unique = table.btree().is_some_and(|btree| {
@@ -798,7 +1074,9 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                             })
                         })
                     });
-                    if (column.primary_key() || is_unique) && column_holds(column)? {
+                    if (column.primary_key() || is_unique)
+                        && exprs.key_column_holds(column, &holds)?
+                    {
                         return Ok(Some(format!(
                             "key column {} of table {}",
                             column.name.as_str(),
@@ -819,13 +1097,7 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                 for key in &index.columns {
                     is_whole_value_key |= match (&key.expr, table.columns().get(key.pos_in_table)) {
                         (Some(expr), _) => exprs.uses_whole_value(expr, &holds)?,
-                        (None, Some(column)) => {
-                            holds_named(&column.ty_str)
-                                || match column.generated_expr() {
-                                    Some(expr) => exprs.uses_whole_value(expr, &holds)?,
-                                    None => false,
-                                }
-                        }
+                        (None, Some(column)) => exprs.key_column_holds(column, &holds)?,
                         (None, None) => false,
                     };
                 }

@@ -40,6 +40,7 @@ use crate::{LimboError, Numeric, Result, Value};
 #[macro_use]
 mod metadata;
 mod struct_value_check;
+pub(crate) use struct_value_check::{is_refused_after_drop, FieldToDrop};
 
 mod affinity;
 mod arrays;

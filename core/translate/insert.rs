@@ -3489,33 +3489,37 @@ fn translate_column_default(
         return Ok(());
     };
     let has_custom_encode = resolved.as_ref().is_some_and(|r| r.has_encode_or_coerce());
-    if has_custom_encode {
-        translate_expr_no_constant_opt(
-            program,
-            None,
-            default_expr,
-            column_register,
-            resolver,
-            NoConstantOptReason::CustomTypeEncode,
-        )?;
-    } else {
-        match default_load {
-            DefaultLoad::IntoColumnRegister => {
-                translate_expr(program, None, default_expr, column_register, resolver)?;
-            }
-            DefaultLoad::ForEachRow => {
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    default_expr,
-                    column_register,
-                    resolver,
-                    NoConstantOptReason::TriggerAssignment,
-                )?;
+    // The DEFAULT is a value that the statement writes to the column, as a
+    // value of its VALUES clause is.
+    program.with_target_column(resolver.schema(), column, |program| {
+        if has_custom_encode {
+            translate_expr_no_constant_opt(
+                program,
+                None,
+                default_expr,
+                column_register,
+                resolver,
+                NoConstantOptReason::CustomTypeEncode,
+            )?;
+        } else {
+            match default_load {
+                DefaultLoad::IntoColumnRegister => {
+                    translate_expr(program, None, default_expr, column_register, resolver)?;
+                }
+                DefaultLoad::ForEachRow => {
+                    translate_expr_no_constant_opt(
+                        program,
+                        None,
+                        default_expr,
+                        column_register,
+                        resolver,
+                        NoConstantOptReason::TriggerAssignment,
+                    )?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Emit bytecode to check PRIMARY KEY uniqueness constraint.
