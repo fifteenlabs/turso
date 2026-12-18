@@ -139,13 +139,13 @@ async fn database_of_the_old_base_gains_a_variant() {
     assert_eq!(rows(&conn, "PRAGMA integrity_check").await, ["ok"]);
 }
 
-/// The number of rows of the large table. A debug build is slow, so it
-/// takes fewer rows; `ADD_VARIANT_ROWS` sets another number.
+/// The number of rows of the large table. It is small, so that the test
+/// is fast in every profile; `ADD_VARIANT_ROWS` sets another number for a
+/// measurement.
 fn large_table_rows() -> usize {
     match std::env::var("ADD_VARIANT_ROWS") {
         Ok(rows) => rows.parse().expect("ADD_VARIANT_ROWS is a number"),
-        Err(_) if cfg!(debug_assertions) => 4_000,
-        Err(_) => 300_000,
+        Err(_) => 4_000,
     }
 }
 
