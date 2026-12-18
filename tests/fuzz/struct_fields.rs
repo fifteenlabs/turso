@@ -375,12 +375,57 @@ mod struct_fields_fuzz {
         index_expr: Option<(String, Vec<usize>)>,
     }
 
+    /// A `struct_pack()` that the schema stores, in the body of a trigger
+    /// or in the DEFAULT of a column.
+    #[derive(Clone, Debug)]
+    struct Pack {
+        /// The struct type of the column that it writes.
+        ty: usize,
+        /// For each of its values, whether the value is not NULL.
+        has_value: Vec<bool>,
+        /// A statement that runs it.
+        run: String,
+    }
+
+    /// A table beside the tables whose rows the model has, with what the
+    /// schema stores for it: a column of arrays, a column of a domain,
+    /// generated columns, an index over them, a trigger or a DEFAULT. Its
+    /// part in the model is what it refuses. `Model::dependents` has the
+    /// fields that it names and the keys that it has, under its name.
+    #[derive(Clone, Debug)]
+    struct Side {
+        name: String,
+        /// The statements that remove it.
+        drop: Vec<String>,
+        /// How many types it has in the catalog.
+        types: usize,
+        pack: Option<Pack>,
+    }
+
+    /// A struct type with fields whose names are keywords, which have the
+    /// quotes in their names, its table `kwt`, and what names its fields.
+    #[derive(Clone, Debug)]
+    struct Keywords {
+        /// The name of each field as the catalog has it. `None` for the
+        /// place of a dropped field.
+        fields: Vec<Option<String>>,
+        /// The kind and the name of what names the field at a position.
+        dependents: Vec<(&'static str, String, usize)>,
+        /// Whether a statement stored the type again.
+        is_changed: bool,
+    }
+
     #[derive(Clone, Debug, Default)]
     struct Model {
         structs: Vec<StructTy>,
         union: Vec<Variant>,
         tables: Vec<Table>,
         dependents: Vec<Dependent>,
+        sides: Vec<Side>,
+        /// The names of the sides that have a key on whole values of the
+        /// union type.
+        union_keys: Vec<String>,
+        keywords: Option<Keywords>,
         /// The stored bytes of each row, as hexadecimal text of `c` and `u`.
         bytes: BTreeMap<(String, i64), Vec<Val>>,
         next_name: usize,
@@ -422,6 +467,17 @@ mod struct_fields_fuzz {
                 .dependents
                 .iter()
                 .any(|dependent| dependent.whole.is_some_and(|root| self.holds(root, target)))
+                || (!self.union_keys.is_empty() && self.union_holds(target))
+        }
+
+        /// Whether a `struct_pack()` that the schema stores has a value at
+        /// the position of the field.
+        fn has_stored_value_at(&self, ty: usize, position: usize) -> bool {
+            self.sides.iter().any(|side| {
+                side.pack.as_ref().is_some_and(|pack| {
+                    pack.ty == ty && pack.has_value.get(position) == Some(&true)
+                })
+            })
         }
 
         /// Whether a stored expression names the field, as the engine must
@@ -615,6 +671,9 @@ mod struct_fields_fuzz {
         snapshots: Vec<Model>,
         mvcc: bool,
         log: Vec<String>,
+        /// The tables with a key on whole values of a struct type that
+        /// `other` has in its temporary database.
+        temp_keys: Vec<(String, usize)>,
         /// How often the engine refused a change that only the name of a
         /// field in a view stands against.
         refused_by_name: usize,
@@ -643,6 +702,7 @@ mod struct_fields_fuzz {
                 snapshots: Vec::new(),
                 mvcc,
                 log: Vec::new(),
+                temp_keys: Vec::new(),
                 refused_by_name: 0,
                 statements: 0,
                 changes: (0, 0),
@@ -1062,7 +1122,9 @@ mod struct_fields_fuzz {
                 "ALTER TYPE {} DROP FIELD {name}",
                 self.model.structs[ty].name
             );
-            let other = live.len() == 1 || self.model.has_whole_value_key(ty);
+            let other = live.len() == 1
+                || self.model.has_whole_value_key(ty)
+                || self.model.has_stored_value_at(ty, position);
             if self.change_named_field(&sql, ty, position, other) {
                 let struct_ty = &mut self.model.structs[ty];
                 struct_ty.fields[position].name = None;
@@ -1410,6 +1472,402 @@ mod struct_fields_fuzz {
             self.conn = connect(&db);
             self.other = connect(&db);
             self.db = db;
+            // The temporary database of a connection goes with it.
+            self.temp_keys.clear();
+        }
+
+        /// Makes a table beside the ones whose rows the model has, with
+        /// one of the things that the schema stores for a table.
+        fn create_side(&mut self, rng: &mut ChaCha8Rng) {
+            if self.model.sides.len() >= 5 {
+                return;
+            }
+            let ty = rng.random_range(0..self.model.structs.len());
+            let ty_name = self.model.structs[ty].name.clone();
+            let name = self.model.fresh("s");
+            let mut drop = vec![format!("DROP TABLE {name}")];
+            let mut types = 0;
+            let mut pack = None;
+            let mut whole = None;
+            let mut named: Vec<(Vec<(usize, usize)>, bool)> = Vec::new();
+            match rng.random_range(0..5) {
+                // Columns of arrays of the struct type and of the union
+                // type, and an index that names one of them.
+                0 => {
+                    self.must(&format!(
+                        "CREATE TABLE {name}(id INTEGER PRIMARY KEY, arr {ty_name}[], us un[]) \
+                         STRICT"
+                    ));
+                    let (key, of_struct, of_union) = match rng.random_range(0..7) {
+                        0 => ("(array_length(arr))".to_string(), true, false),
+                        1 => ("(hex(arr))".to_string(), true, false),
+                        2 => (format!("(id) WHERE {name}.arr = {name}.arr"), true, false),
+                        3 => ("(id) WHERE arr IS NOT NULL".to_string(), false, false),
+                        4 => ("(hex(us))".to_string(), false, true),
+                        5 => ("(id) WHERE array_length(us) > 0".to_string(), false, true),
+                        _ => ("(id) WHERE us IS NULL".to_string(), false, false),
+                    };
+                    self.must(&format!("CREATE INDEX {name}_i ON {name}{key}"));
+                    if of_struct {
+                        whole = Some(ty);
+                    }
+                    if of_union {
+                        self.model.union_keys.push(name.clone());
+                    }
+                }
+                // A domain over the struct type, with a CHECK that names a
+                // field, and a column of the domain.
+                1 => {
+                    let domain = self.model.fresh("dm");
+                    let check = match self.random_leaf(rng, ty, "value") {
+                        Some((sql, fields, _, _)) if rng.random_bool(0.6) => {
+                            named.push((fields, true));
+                            format!(" CHECK ({sql} IS NULL OR {sql} IS NOT NULL)")
+                        }
+                        _ => String::new(),
+                    };
+                    self.must(&format!("CREATE DOMAIN {domain} AS {ty_name}{check}"));
+                    // The engine cannot compile a CHECK that reads a field
+                    // of `value`, so a table with a column of such a domain
+                    // takes no row and fails integrity_check. Only a domain
+                    // without a CHECK gets a column.
+                    let key = rng.random_range(0..3);
+                    if check.is_empty() {
+                        self.must(&format!(
+                            "CREATE TABLE {name}(id INTEGER PRIMARY KEY, c {domain}{}) STRICT",
+                            if key == 0 { " UNIQUE" } else { "" }
+                        ));
+                        if key == 1 {
+                            self.must(&format!("CREATE INDEX {name}_i ON {name}(hex(c))"));
+                        }
+                        if key < 2 {
+                            whole = Some(ty);
+                        }
+                    } else {
+                        self.must(&format!(
+                            "CREATE TABLE {name}(id INTEGER PRIMARY KEY) STRICT"
+                        ));
+                    }
+                    drop.push(format!("DROP DOMAIN {domain}"));
+                    types = 1;
+                }
+                // Generated columns that give text of the whole value, the
+                // second through the first, and an index that names one.
+                2 => {
+                    self.must(&format!(
+                        "CREATE TABLE {name}(id INTEGER PRIMARY KEY, c {ty_name}, \
+                         g TEXT AS (hex(c)), h TEXT AS (lower(g))) STRICT"
+                    ));
+                    let (key, is_whole) = match rng.random_range(0..6) {
+                        0 => ("(h)", true),
+                        1 => ("(lower(g))", true),
+                        2 => ("(id) WHERE g > 'x'", true),
+                        3 => ("(id) WHERE length(h) > 2", true),
+                        4 => ("(id) WHERE c IS NOT NULL", false),
+                        _ => ("", false),
+                    };
+                    if !key.is_empty() {
+                        self.must(&format!("CREATE INDEX {name}_i ON {name}{key}"));
+                    }
+                    if is_whole {
+                        whole = Some(ty);
+                    }
+                }
+                // A trigger or a DEFAULT that writes struct_pack() to a
+                // column of the struct type, and a trigger that names a
+                // field.
+                kind => {
+                    let fields = self.model.structs[ty].fields.clone();
+                    let count = rng.random_range(1..=fields.len());
+                    let has_value: Vec<bool> = fields[..count]
+                        .iter()
+                        .map(|field| {
+                            field.name.is_some()
+                                && !matches!(field.ty, Ty::Struct(_))
+                                && rng.random_bool(0.5)
+                        })
+                        .collect();
+                    let values: Vec<&str> = has_value
+                        .iter()
+                        .map(|has_value| if *has_value { "1" } else { "NULL" })
+                        .collect();
+                    let packed = format!("struct_pack({})", values.join(", "));
+                    let run = if kind == 3 {
+                        self.must(&format!(
+                            "CREATE TABLE {name}(id INTEGER PRIMARY KEY, c {ty_name} \
+                             DEFAULT ({packed})) STRICT"
+                        ));
+                        if rng.random_bool(0.5) {
+                            format!("INSERT INTO {name} DEFAULT VALUES")
+                        } else {
+                            format!("INSERT INTO {name}(id) VALUES (NULL)")
+                        }
+                    } else {
+                        self.must(&format!(
+                            "CREATE TABLE {name}(id INTEGER PRIMARY KEY, c {ty_name}) STRICT"
+                        ));
+                        self.must(&format!(
+                            "CREATE TABLE {name}_src(id INTEGER PRIMARY KEY) STRICT"
+                        ));
+                        let write = match rng.random_range(0..3) {
+                            0 => format!("INSERT INTO {name}(c) VALUES ({packed})"),
+                            1 => format!("UPDATE {name} SET c = {packed}"),
+                            _ => format!(
+                                "INSERT INTO {name}(id, c) VALUES (1, NULL) \
+                                 ON CONFLICT(id) DO UPDATE SET c = coalesce(c, {packed})"
+                            ),
+                        };
+                        self.must(&format!(
+                            "CREATE TRIGGER {name}_tr AFTER INSERT ON {name}_src BEGIN {write}; END"
+                        ));
+                        let live = self.model.structs[ty].live();
+                        if rng.random_bool(0.4) {
+                            let position = *live.choose(rng).unwrap();
+                            let field = fields[position].name.clone().unwrap();
+                            self.must(&format!(
+                                "CREATE TRIGGER {name}_nm AFTER DELETE ON {name}_src BEGIN \
+                                 UPDATE {name} SET c = struct_set(c, '{field}', NULL); END"
+                            ));
+                            named.push((vec![(ty, position)], true));
+                        }
+                        drop.insert(0, format!("DROP TABLE {name}_src"));
+                        format!("INSERT INTO {name}_src VALUES (NULL)")
+                    };
+                    pack = Some(Pack { ty, has_value, run });
+                }
+            }
+            if whole.is_some() {
+                named.push((Vec::new(), false));
+            }
+            for (fields, by_name) in named {
+                self.model.dependents.push(Dependent {
+                    object: None,
+                    table: name.clone(),
+                    fields,
+                    by_name,
+                    whole: if by_name { None } else { whole },
+                    index_expr: None,
+                });
+            }
+            self.model.sides.push(Side {
+                name,
+                drop,
+                types,
+                pack,
+            });
+        }
+
+        fn drop_side(&mut self, rng: &mut ChaCha8Rng) {
+            if self.model.sides.is_empty() {
+                return;
+            }
+            let at = rng.random_range(0..self.model.sides.len());
+            let side = self.model.sides.remove(at);
+            for sql in &side.drop {
+                self.must(sql);
+            }
+            self.model
+                .dependents
+                .retain(|dependent| dependent.table != side.name);
+            self.model.union_keys.retain(|name| *name != side.name);
+        }
+
+        /// Each trigger and each DEFAULT that the schema stores still runs:
+        /// no change of a type broke one.
+        fn check_sides(&mut self) {
+            for side in self.model.sides.clone() {
+                if let Some(pack) = side.pack {
+                    self.must(&pack.run);
+                }
+            }
+        }
+
+        /// A step on the struct type whose fields have keywords as names.
+        fn keywords_step(&mut self, rng: &mut ChaCha8Rng) {
+            let Some(mut keywords) = self.model.keywords.clone() else {
+                self.must("CREATE TYPE kw AS STRUCT(\"key\" INT, \"order\" INT, plain INT)");
+                self.must("CREATE TABLE kwt(id INTEGER PRIMARY KEY, c kw) STRICT");
+                self.must("INSERT INTO kwt VALUES (1, struct_pack(10, 20, 30))");
+                self.model.keywords = Some(Keywords {
+                    fields: ["\"key\"", "\"order\"", "plain"]
+                        .map(|name| Some(name.to_string()))
+                        .to_vec(),
+                    dependents: Vec::new(),
+                    is_changed: false,
+                });
+                return;
+            };
+            let live: Vec<usize> = (0..keywords.fields.len())
+                .filter(|position| keywords.fields[*position].is_some())
+                .collect();
+            let position = *live.choose(rng).unwrap();
+            let stored = keywords.fields[position].clone().unwrap();
+            let plain = stored.trim_matches('"').to_string();
+            let is_named = keywords
+                .dependents
+                .iter()
+                .any(|(_, _, named)| *named == position);
+            match rng.random_range(0..5) {
+                0 | 1 if keywords.dependents.len() < 3 => {
+                    let name = self.model.fresh("kwo");
+                    let kind = match rng.random_range(0..4) {
+                        0 => {
+                            self.must(&format!(
+                                "CREATE INDEX {name} ON kwt(struct_extract(c, '{stored}'))"
+                            ));
+                            "INDEX"
+                        }
+                        // A view names the field with its quotes, which the
+                        // name in the syntax tree has not.
+                        1 => {
+                            self.must(&format!(
+                                "CREATE VIEW {name} AS SELECT c.{stored} AS x FROM kwt"
+                            ));
+                            "VIEW"
+                        }
+                        2 => {
+                            self.must(&format!(
+                                "CREATE VIEW {name} AS SELECT struct_extract(c, '{stored}') AS x \
+                                 FROM kwt"
+                            ));
+                            "VIEW"
+                        }
+                        // A trigger names it without the quotes, in capitals.
+                        _ => {
+                            self.must(&format!(
+                                "CREATE TRIGGER {name} AFTER DELETE ON kwt BEGIN \
+                                 SELECT struct_extract(old.c, '{}'); END",
+                                plain.to_uppercase()
+                            ));
+                            "TRIGGER"
+                        }
+                    };
+                    keywords.dependents.push((kind, name, position));
+                }
+                0 | 1 => {}
+                2 if !keywords.dependents.is_empty() => {
+                    let at = rng.random_range(0..keywords.dependents.len());
+                    let (kind, name, _) = keywords.dependents.remove(at);
+                    self.must(&format!("DROP {kind} {name}"));
+                }
+                2 => {}
+                3 => {
+                    let to = self.model.fresh("kq");
+                    let sql = format!("ALTER TYPE kw RENAME FIELD {stored} TO {to}");
+                    if self.expect_dependent(&sql, is_named) {
+                        keywords.fields[position] = Some(to);
+                        keywords.is_changed = true;
+                    }
+                }
+                _ => {
+                    // DROP FIELD finds the field with its quotes and
+                    // without. `order` alone is no name in a statement.
+                    let written = if rng.random_bool(0.5) && plain != "order" {
+                        &plain
+                    } else {
+                        &stored
+                    };
+                    let sql = format!("ALTER TYPE kw DROP FIELD {written}");
+                    if live.len() == 1 {
+                        self.expect(&sql, true);
+                    } else if self.expect_dependent(&sql, is_named) {
+                        keywords.fields[position] = None;
+                        keywords.is_changed = true;
+                    }
+                }
+            }
+            self.model.keywords = Some(keywords);
+        }
+
+        /// Runs a change of a field, which is refused when something names
+        /// the field, and then with the error of a dependent.
+        fn expect_dependent(&mut self, sql: &str, refused: bool) -> bool {
+            match (self.execute(sql), refused) {
+                (Ok(()), false) => true,
+                (Err(error), true) if error.to_string().contains("depends on it") => false,
+                (Err(error), _) => self.fail(format!("{sql}: {error}")),
+                (Ok(()), true) => {
+                    self.fail(format!("{sql} was accepted, and the model refuses it"))
+                }
+            }
+        }
+
+        fn check_keywords(&mut self) {
+            let Some(keywords) = self.model.keywords.clone() else {
+                return;
+            };
+            for (position, stored) in keywords.fields.iter().enumerate() {
+                let Some(stored) = stored else {
+                    continue;
+                };
+                let sql = format!("SELECT struct_extract(c, '{stored}') FROM kwt");
+                let rows = must_query(&self.conn, &sql);
+                if rows != [[Val::Int((position as i64 + 1) * 10)]] {
+                    self.fail(format!("{sql} gives {rows:?}"));
+                }
+            }
+            if keywords.is_changed {
+                let fields: Vec<String> = keywords
+                    .fields
+                    .iter()
+                    .map(|field| match field {
+                        Some(stored) => format!("{stored} INT"),
+                        None => "DROPPED".to_string(),
+                    })
+                    .collect();
+                let expected = format!("CREATE TYPE kw AS STRUCT ({})", fields.join(", "));
+                let rows = must_query(
+                    &self.conn,
+                    "SELECT sql FROM __turso_internal_types WHERE name = 'kw'",
+                );
+                if rows != [[Val::Text(expected.clone())]] {
+                    self.fail(format!("the catalog has {rows:?} for kw, not {expected}"));
+                }
+            }
+        }
+
+        /// The limit that the README states: the checks of ADD FIELD and
+        /// DROP FIELD read the temporary database of the connection that
+        /// runs the statement, and of no other. So `other`, which has a key
+        /// on whole values in its temporary database, is refused, and the
+        /// model, which is the model of `conn`, does not know the key.
+        fn temp_step(&mut self, rng: &mut ChaCha8Rng) {
+            if !self.snapshots.is_empty() {
+                return;
+            }
+            let run_on_other = |scenario: &mut Self, sql: &str| {
+                scenario
+                    .log
+                    .push(format!("-- on the other connection: {sql}"));
+                scenario.other.execute(sql)
+            };
+            if self.temp_keys.len() < 2 && rng.random_bool(0.5) {
+                let ty = rng.random_range(0..self.model.structs.len());
+                let name = self.model.fresh("tk");
+                let sql = format!(
+                    "CREATE TEMP TABLE {name}(id INTEGER PRIMARY KEY, c {} UNIQUE) STRICT",
+                    self.model.structs[ty].name
+                );
+                if let Err(error) = run_on_other(self, &sql) {
+                    self.fail(format!("{sql}: {error}"));
+                }
+                self.temp_keys.push((name, ty));
+                return;
+            }
+            let Some((_, ty)) = self.temp_keys.choose(rng).cloned() else {
+                return;
+            };
+            let field = self.model.fresh("tf");
+            let sql = format!(
+                "ALTER TYPE {} ADD FIELD {field} INT",
+                self.model.structs[ty].name
+            );
+            match run_on_other(self, &sql) {
+                Err(error) if error.to_string().contains("compares whole values") => {}
+                other => self.fail(format!(
+                    "{sql} on the connection that has the temporary key: {other:?}"
+                )),
+            }
         }
 
         /// Checks the rows of each table of `model` on `conn`: each field
@@ -1625,7 +2083,15 @@ mod struct_fields_fuzz {
         /// each struct type are the fields of the model.
         fn check_catalog(&mut self) {
             let rows = must_query(&self.conn, "SELECT name, sql FROM __turso_internal_types");
-            if rows.len() != self.model.structs.len() + 1 {
+            let others = 1
+                + self
+                    .model
+                    .sides
+                    .iter()
+                    .map(|side| side.types)
+                    .sum::<usize>()
+                + usize::from(self.model.keywords.is_some());
+            if rows.len() != self.model.structs.len() + others {
                 self.fail(format!("the catalog has the types {rows:?}"));
             }
             for row in rows {
@@ -1711,20 +2177,24 @@ mod struct_fields_fuzz {
             }
             self.check_indexes(rng);
             self.check_catalog();
+            self.check_keywords();
+            if rng.random_bool(0.3) {
+                self.check_sides();
+            }
             if rng.random_bool(0.2) {
                 self.check_dropped_names();
             }
             if rng.random_bool(0.15) {
-                let result = must_query(&self.conn, "PRAGMA integrity_check");
-                if result != [[Val::Text("ok".to_string())]] {
-                    self.fail(format!("integrity_check: {result:?}"));
+                match query(&self.conn, "PRAGMA integrity_check") {
+                    Ok(result) if result == [[Val::Text("ok".to_string())]] => {}
+                    other => self.fail(format!("integrity_check: {other:?}")),
                 }
             }
         }
 
         fn step(&mut self, rng: &mut ChaCha8Rng) {
             let mut outcome = Outcome::default();
-            match rng.random_range(0..100) {
+            match rng.random_range(0..114) {
                 0..=2 => self.create_struct(rng),
                 3..=5 => self.create_table(rng),
                 6..=11 => self.create_dependent(rng),
@@ -1740,8 +2210,12 @@ mod struct_fields_fuzz {
                 69..=84 => self.update(rng, &mut outcome),
                 85..=87 => self.delete(rng),
                 88..=96 => self.transaction(rng),
-                _ if self.snapshots.is_empty() => self.reopen(),
-                _ => {}
+                97..=99 if self.snapshots.is_empty() => self.reopen(),
+                97..=99 => {}
+                100..=104 => self.create_side(rng),
+                105..=106 => self.drop_side(rng),
+                107..=110 => self.keywords_step(rng),
+                _ => self.temp_step(rng),
             }
             self.check(rng, &outcome);
         }
