@@ -3410,12 +3410,27 @@ pub(super) fn op_union_tag(
     let tag_name = match val {
         Value::Blob(blob) if !blob.is_empty() => {
             let tag_index = blob[0] as usize;
-            debug_assert!(
-                tag_index < tag_names.len(),
-                "union tag index {tag_index} out of range (len={})",
-                tag_names.len()
-            );
-            tag_names.get(tag_index)
+            match tag_names.get(tag_index) {
+                Some(name) => Some(name),
+                // The statement could not tell the union type of the value
+                // when it was compiled, so it has no names.
+                None if tag_names.is_empty() => None,
+                // The statement has the names of the variants from the
+                // time when it was compiled, and the value has a later
+                // variant. The engine does not check the bytes of a union
+                // value that it stores, so there is more than one way to
+                // such a value, and the error names no single cause.
+                None => {
+                    return Err(LimboError::SqlError(format!(
+                        "union value has variant number {tag_index}, but the statement knows \
+                         only {} variants of the type; the type may have got a variant after \
+                         the statement was compiled, or the value may come from a union type \
+                         with more variants",
+                        tag_names.len()
+                    ))
+                    .into());
+                }
+            }
         }
         _ => None,
     };

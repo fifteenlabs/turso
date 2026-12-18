@@ -94,6 +94,14 @@ fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
     try_rows(conn, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
+/// The next row of a statement that the test steps by hand.
+fn next_row(statement: &mut Statement) -> Option<String> {
+    statement
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap()
+        .map(|row| row.get_values().map(show).collect::<Vec<_>>().join("|"))
+}
+
 const PAYLOAD: &[&str] = &[
     "CREATE TYPE payload AS UNION(n INT, s TEXT)",
     "CREATE TABLE t(id INTEGER PRIMARY KEY, p payload) STRICT",
@@ -451,6 +459,54 @@ fn a_statement_compiled_before_add_variant_knows_the_new_variant() {
     assert_eq!(rows(&other, ROWS_OF_T), rows(&conn, ROWS_OF_T));
 }
 
+/// A statement that has returned some of its rows cannot be compiled again.
+/// On the connection that changes the type, such a statement can come to a
+/// value of the new variant, for which it has no name. It fails there. It
+/// does not return a wrong name.
+#[test]
+fn a_statement_in_progress_fails_at_a_value_of_the_new_variant() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("in_progress.db");
+    let db = open(path.to_str().unwrap());
+    let conn = connect(&db);
+    let other = connect(&db);
+    run(&conn, PAYLOAD);
+
+    let tags_sql = "SELECT id, union_tag(p) FROM t ORDER BY id";
+    let mut same = conn.prepare(tags_sql).unwrap();
+    let mut snapshot = other.prepare(tags_sql).unwrap();
+    assert_eq!(next_row(&mut same).as_deref(), Some("1|n"));
+    assert_eq!(next_row(&mut snapshot).as_deref(), Some("1|n"));
+
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+        ],
+    );
+
+    assert_eq!(next_row(&mut same).as_deref(), Some("2|s"));
+    let error = same
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("union value has variant number 2, but the statement knows only 2 variants"),
+        "{error}"
+    );
+    drop(same);
+    // The statement of the other connection reads the rows of the time when
+    // it started, which have no value of the new variant.
+    assert_eq!(next_row(&mut snapshot).as_deref(), Some("2|s"));
+    assert_eq!(next_row(&mut snapshot), None);
+    drop(snapshot);
+
+    let expected = ["1|n", "2|s", "3|b"];
+    assert_eq!(rows(&conn, tags_sql), expected);
+    assert_eq!(rows(&other, tags_sql), expected);
+}
+
 #[test]
 fn rollback_removes_the_variant() {
     let dir = TempDir::new().unwrap();
@@ -782,6 +838,13 @@ fn tables_of_other_databases_use_the_types_of_the_main_database() {
         assert!(error.contains("no such table"), "{error}");
         conn.close().unwrap();
     }
+    // The attached file alone has not the type of its column: the values
+    // are bytes without a variant there.
+    let db = open(attached.to_str().unwrap());
+    let alone = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .and_then(|conn| try_rows(&conn, "SELECT id, union_tag(p) FROM a ORDER BY id"));
+    assert_eq!(alone.unwrap(), ["1|NULL", "2|NULL"]);
 }
 
 /// What is built on a union type takes the new variant: a union and a struct
