@@ -3981,9 +3981,16 @@ fn check_new_variant_type(
     let schema = resolver.schema();
     let registry_key = type_registry_key(union_key);
     let written_name = column_declared_type(&written.name);
-    let mut pending = vec![type_registry_key(&written_name)];
+    let written_key = type_registry_key(&written_name);
+    if schema.type_registry().get(&written_key).is_none()
+        && !crate::util::is_builtin_strict_type(&written_name)
+    {
+        bail_parse_error!(
+            "unknown datatype for variant {variant_name} of type {shown}: \"{written_name}\""
+        );
+    }
+    let mut pending = vec![written_key];
     let mut seen = std::collections::HashSet::new();
-    let mut is_written_type = true;
     while let Some(key) = pending.pop() {
         if key == registry_key {
             bail_parse_error!(
@@ -3994,24 +4001,9 @@ fn check_new_variant_type(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let Some(named) = schema.type_registry().get(&key) else {
-            if is_written_type && !crate::util::is_builtin_strict_type(&written_name) {
-                bail_parse_error!(
-                    "unknown datatype for variant {variant_name} of type {shown}: \"{written_name}\""
-                );
-            }
-            is_written_type = false;
-            continue;
-        };
-        is_written_type = false;
-        match &named.kind {
-            TypeDefKind::Struct(StructDef { fields }) => {
-                pending.extend(fields.iter().map(|f| type_registry_key(&f.type_name)));
-            }
-            TypeDefKind::Union(UnionDef { variants, .. }) => {
-                pending.extend(variants.iter().map(|v| type_registry_key(&v.type_name)));
-            }
-            TypeDefKind::Custom { base, .. } => pending.push(type_registry_key(base)),
+        if let Some(named) = schema.type_registry().get(&key) {
+            let (type_names, _) = type_def_references(named);
+            pending.extend(type_names.into_iter().map(type_registry_key));
         }
     }
     Ok(())
@@ -4322,9 +4314,27 @@ fn find_type_using(
     Ok(None)
 }
 
-/// Whether the definition of `type_def` names the type `registry_key`. Every
-/// field is listed by name, so a new field has to say whether it can name one.
+/// Whether the definition of `type_def` names the type `registry_key`.
 pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Result<bool> {
+    let (type_names, exprs) = type_def_references(type_def);
+    if type_names
+        .into_iter()
+        .any(|name| type_registry_key(name) == registry_key)
+    {
+        return Ok(true);
+    }
+    for expr in exprs {
+        if expr_casts_to_type(expr, registry_key)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The type names that the definition of `type_def` holds, and the
+/// expressions of it that can cast to a type. Every field is listed by name,
+/// so a new field has to say whether it can name a type.
+fn type_def_references(type_def: &TypeDef) -> (Vec<&str>, Vec<&ast::Expr>) {
     let TypeDef {
         name: _,
         key: _,
@@ -4393,19 +4403,8 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             Vec::new(),
         ),
     };
-    if type_names
-        .into_iter()
-        .any(|name| type_registry_key(name) == registry_key)
-    {
-        return Ok(true);
-    }
     let domain_checks = domain_checks.iter().map(|c| c.check.as_ref());
-    for expr in exprs.into_iter().chain(domain_checks) {
-        if expr_casts_to_type(expr, registry_key)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    (type_names, exprs.into_iter().chain(domain_checks).collect())
 }
 
 fn expr_casts_to_type(expr: &ast::Expr, registry_key: &str) -> Result<bool> {

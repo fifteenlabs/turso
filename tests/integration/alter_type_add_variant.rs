@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 use tempfile::TempDir;
+use turso_core::ast::TypeParam;
 use turso_core::dialect::Dialect;
+use turso_core::schema::SchemaBuilder;
+use turso_core::types::{Order, Type};
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole,
     Statement, Value, IO,
@@ -24,6 +27,47 @@ impl Dialect for CustomTypesDialect {
 
     fn requires_custom_types(&self) -> bool {
         true
+    }
+}
+
+/// [CustomTypesDialect] with the type `payload_param`.
+struct ParamTypeDialect;
+
+#[turso_macros::delegate(to = CustomTypesDialect)]
+impl Dialect for ParamTypeDialect {
+    fn name(&self) -> &'static str {
+        "custom-types-param"
+    }
+
+    fn schema_builder(&self, enable_custom_types: bool) -> turso_core::Result<SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
+            .builtin_type(&PayloadParam)
+    }
+}
+
+/// A type that takes each value as a `payload`. CREATE TYPE cannot make a
+/// type with a parameter, so the dialect adds this type.
+#[derive(Debug)]
+struct PayloadParam;
+
+impl Type for PayloadParam {
+    fn name(&self) -> &str {
+        "payload_param"
+    }
+
+    fn params(&self) -> Vec<TypeParam> {
+        vec![TypeParam {
+            name: "value".to_string(),
+            ty: Some("payload".to_string()),
+        }]
+    }
+
+    fn base(&self) -> &str {
+        "blob"
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -300,6 +344,28 @@ fn add_variant_refuses_what_it_cannot_add() {
         assert_eq!(rows(&conn, TYPES), before, "{sql}");
     }
     assert_eq!(rows(&conn, ROWS_OF_T).len(), 2);
+}
+
+/// A type can hold the union type as the type of its parameter. No
+/// statement makes such a type after the union type, so the test opens the
+/// database again with a dialect that has one.
+#[test]
+fn add_variant_refuses_a_type_that_holds_the_union_as_a_parameter() {
+    let (_dir, path) = temp_db("param.db");
+    run(&connect(&open(&path)), PAYLOAD);
+    let db = open_dialect(&path, DatabaseOpts::new(), Arc::new(ParamTypeDialect));
+    let conn = connect(&db);
+    let error = error_of(&conn, "ALTER TYPE payload ADD VARIANT x payload_param");
+    assert!(
+        error.contains(
+            "the type of variant x cannot hold a value of type payload itself: payload_param"
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT)"]
+    );
 }
 
 #[test]
