@@ -3720,13 +3720,14 @@ pub fn translate_alter_type(
     if type_def.is_builtin {
         bail_parse_error!("cannot alter built-in type: {shown}");
     }
+    let row_name = type_row_name(type_def, resolver);
     if let ast::AlterTypeBody::AddVariant {
         variant,
         if_not_exists,
     } = body
     {
         return translate_add_union_variant(
-            &normalized_name,
+            &row_name,
             type_def,
             variant,
             *if_not_exists,
@@ -3803,7 +3804,7 @@ pub fn translate_alter_type(
         TypeText::Literal(type_sql_text(&pieces)?)
     };
 
-    emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
+    emit_type_definition(program, &cmd_context, &row_name, sql, true)?;
     emit_schema_cookie(resolver, program);
     Ok(())
 }
@@ -3818,7 +3819,7 @@ const MAX_UNION_VARIANTS: usize = 256;
 /// again, with the new variant, and the schema of the connection takes the
 /// new type. No table and no index is written.
 fn translate_add_union_variant(
-    normalized_name: &str,
+    row_name: &str,
     type_def: &TypeDef,
     variant: &ast::TypeField,
     if_not_exists: bool,
@@ -3826,7 +3827,7 @@ fn translate_add_union_variant(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let shown = display_name_of_key(normalized_name);
+    let shown = display_name_of_key(row_name);
     let Some(union_def) = type_def.union_def() else {
         let kind = if type_def.is_domain {
             "a domain"
@@ -3860,7 +3861,7 @@ fn translate_add_union_variant(
             union_def.variants.len()
         );
     }
-    check_new_variant_type(normalized_name, &shown, variant, resolver)?;
+    check_new_variant_type(row_name, &shown, variant, resolver)?;
 
     let sql = union_sql_with_variant(type_def, variant, resolver)?;
 
@@ -3868,7 +3869,7 @@ fn translate_add_union_variant(
     emit_type_definition(
         program,
         &cmd_context,
-        normalized_name,
+        row_name,
         TypeText::Literal(sql),
         true,
     )?;
@@ -4000,6 +4001,19 @@ fn check_new_variant_type(
         }
     }
     Ok(())
+}
+
+/// The name that the row of a type has in the catalog. CREATE TYPE gives the
+/// row the key of the name that it was written with, and it writes this name
+/// into the stored statement, where a quoted name gets a second pair of
+/// quotes. ALTER TYPE and DROP TYPE must not take the name from their own
+/// statement: the registry finds the type `t` for `"t"` too, and a row with
+/// the name `"t"` is not the row of the type.
+fn type_row_name(type_def: &TypeDef, resolver: &Resolver) -> String {
+    normalize_ident(
+        resolver.schema().ident_rules(),
+        &dequote(type_def.stored_name()),
+    )
 }
 
 pub fn translate_drop_type(

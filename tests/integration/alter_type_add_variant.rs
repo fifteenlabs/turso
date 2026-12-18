@@ -372,6 +372,67 @@ fn add_variant_keeps_the_stored_text_of_the_type() {
     }
 }
 
+/// The row of a type has the name that CREATE TYPE stored. The statement
+/// finds the type when its name is written with quotes or in another case,
+/// and it must then change the row of the type and not add a second row.
+#[test]
+fn a_quoted_type_name_changes_the_row_of_the_type() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("quoted.db");
+    let path = path.to_str().unwrap();
+    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+    let payload =
+        "payload|CREATE TYPE payload AS UNION(n INT, s TEXT, q1 INT, q2 INT, q3 INT, q4 INT)";
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        run(&conn, PAYLOAD);
+        run(
+            &conn,
+            &[
+                "CREATE TYPE Mood AS ENUM ('sad', 'ok')",
+                "ALTER TYPE \"payload\" ADD VARIANT q1 INT",
+                "ALTER TYPE `payload` ADD VARIANT q2 INT",
+                "ALTER TYPE \"PAYLOAD\" ADD VARIANT q3 INT",
+                "ALTER TYPE Payload ADD VARIANT q4 INT",
+                "ALTER TYPE \"mood\" ADD VALUE 'good'",
+                "ALTER TYPE `MOOD` ADD VALUE 'great'",
+                "ALTER TYPE \"Mood\" RENAME VALUE 'sad' TO 'bad'",
+                "INSERT INTO t VALUES (3, union_value('q4', 4))",
+            ],
+        );
+        // The parser has no name in brackets or in single quotes here.
+        for sql in [
+            "ALTER TYPE [payload] ADD VARIANT q5 INT",
+            "ALTER TYPE 'payload' ADD VARIANT q5 INT",
+            "ALTER TYPE [mood] ADD VALUE 'x'",
+        ] {
+            let error = error_of(&conn, sql);
+            assert!(error.contains("syntax error"), "{sql}: {error}");
+        }
+        let stored = rows(&conn, types);
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        assert!(
+            stored[0].starts_with(
+                "mood|CREATE TYPE Mood AS ENUM ('bad' = 1, 'ok' = 2, 'good' = 3, 'great' = 4)"
+            ),
+            "{stored:?}"
+        );
+        assert_eq!(stored[1], payload);
+        conn.close().unwrap();
+    }
+    let db = open(path);
+    let conn = connect(&db);
+    let stored = rows(&conn, types);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[1], payload);
+    assert_eq!(
+        rows(&conn, "SELECT id, union_tag(p) FROM t ORDER BY id"),
+        ["1|n", "2|s", "3|q4"]
+    );
+    run(&conn, &["INSERT INTO t VALUES (4, union_value('q1', 1))"]);
+}
+
 #[test]
 fn sqlite_dialect_refuses_add_variant() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
