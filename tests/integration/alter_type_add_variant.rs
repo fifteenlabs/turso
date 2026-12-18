@@ -1,0 +1,978 @@
+//! `ALTER TYPE ... ADD VARIANT` on a union type, with a dialect that has
+//! custom types.
+
+use std::sync::Arc;
+use tempfile::TempDir;
+use turso_core::dialect::Dialect;
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole,
+    Statement, Value, IO,
+};
+use turso_sqlite::SqliteDialect;
+
+struct CustomTypesDialect;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for CustomTypesDialect {
+    fn name(&self) -> &'static str {
+        "custom-types"
+    }
+
+    fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+}
+
+fn open_with(path: &str, opts: DatabaseOpts) -> Arc<Database> {
+    let io: Arc<dyn IO> = if path == ":memory:" {
+        Arc::new(MemoryIO::new())
+    } else {
+        Arc::new(PlatformIO::new().unwrap())
+    };
+    Database::open_file_with_flags(
+        io,
+        path,
+        OpenFlags::default(),
+        opts,
+        None,
+        Arc::new(CustomTypesDialect),
+    )
+    .unwrap()
+}
+
+fn open(path: &str) -> Arc<Database> {
+    open_with(path, DatabaseOpts::new())
+}
+
+fn connect(db: &Arc<Database>) -> Arc<Connection> {
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
+
+fn run(conn: &Arc<Connection>, statements: &[&str]) {
+    for sql in statements {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+fn error_of(conn: &Arc<Connection>, sql: &str) -> String {
+    match try_rows(conn, sql) {
+        Ok(rows) => panic!("{sql} did not fail: {rows:?}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn show(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Blob(bytes) => bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
+        other => other.to_string(),
+    }
+}
+
+fn collect(statement: &mut Statement) -> turso_core::Result<Vec<String>> {
+    let mut rows = Vec::new();
+    statement.run_with_row_callback(|row| {
+        rows.push(row.get_values().map(show).collect::<Vec<_>>().join("|"));
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn try_rows(conn: &Arc<Connection>, sql: &str) -> turso_core::Result<Vec<String>> {
+    collect(&mut conn.prepare(sql)?)
+}
+
+/// Each row of the result as one text, with `|` between the columns and a
+/// blob in hexadecimal.
+fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    try_rows(conn, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+const PAYLOAD: &[&str] = &[
+    "CREATE TYPE payload AS UNION(n INT, s TEXT)",
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, p payload) STRICT",
+    "CREATE INDEX t_tag ON t(union_tag(p))",
+    "INSERT INTO t VALUES (1, union_value('n', 7))",
+    "INSERT INTO t VALUES (2, union_value('s', 'two'))",
+];
+
+const ROWS_OF_T: &str = "SELECT id, union_tag(p), hex(p) FROM t ORDER BY id";
+
+const TYPE_OF_PAYLOAD: &str = "SELECT sql FROM __turso_internal_types WHERE name = 'payload'";
+
+#[test]
+fn add_variant_takes_the_next_position_and_keeps_the_stored_values() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    let before = rows(&conn, ROWS_OF_T);
+    assert_eq!(before, ["1|n|00020107", "2|s|01021374776F"]);
+
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "alter type PAYLOAD add variant r real",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, r real)"]
+    );
+    assert_eq!(rows(&conn, ROWS_OF_T), before);
+
+    run(
+        &conn,
+        &[
+            "INSERT INTO t VALUES (3, union_value('b', x'0102'))",
+            "INSERT INTO t VALUES (4, union_value('r', 1.5))",
+            "INSERT INTO t VALUES (5, union_value('n', 8))",
+        ],
+    );
+    // The first byte of a value is the position of its variant.
+    assert_eq!(
+        rows(&conn, ROWS_OF_T),
+        [
+            "1|n|00020107",
+            "2|s|01021374776F",
+            "3|b|0202100102",
+            "4|r|0302073FF8000000000000",
+            "5|n|00020108",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, p.n, p.s, hex(p.b), union_extract(p, 'r') FROM t ORDER BY id"
+        ),
+        [
+            "1|7|NULL||NULL",
+            "2|NULL|two||NULL",
+            "3|NULL|NULL|0102|NULL",
+            "4|NULL|NULL||1.5",
+            "5|8|NULL||NULL",
+        ]
+    );
+    // The index on the name of the variant has the new rows and is used.
+    assert_eq!(
+        rows(&conn, "SELECT id FROM t WHERE union_tag(p) = 'b'"),
+        ["3"]
+    );
+    let plan = rows(
+        &conn,
+        "EXPLAIN QUERY PLAN SELECT id FROM t WHERE union_tag(p) = 'b'",
+    );
+    assert!(plan[0].contains("USING INDEX t_tag"), "{plan:?}");
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+#[test]
+fn add_variant_refuses_what_it_cannot_add() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    run(
+        &conn,
+        &[
+            "CREATE TYPE point AS STRUCT(x INT, y INT)",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE DOMAIN positive AS integer CHECK (value > 0)",
+            "CREATE DOMAIN payload_domain AS payload",
+            "CREATE TYPE holder AS STRUCT(id INT, p payload)",
+            "CREATE TYPE outer_u AS UNION(wrapped payload, k INT)",
+            "CREATE TYPE far AS STRUCT(o outer_u)",
+        ],
+    );
+    let types = "SELECT name, sql FROM __turso_internal_types ORDER BY name";
+    let before = rows(&conn, types);
+    for (sql, expected) in [
+        (
+            "ALTER TYPE nosuch ADD VARIANT x INT",
+            "no such type: nosuch",
+        ),
+        // A type of SQLite is not in the table of types.
+        (
+            "ALTER TYPE integer ADD VARIANT x INT",
+            "no such type: integer",
+        ),
+        (
+            "ALTER TYPE positive ADD VARIANT x INT",
+            "cannot add a variant to type positive: it is a domain, not a union",
+        ),
+        (
+            "ALTER TYPE payload_domain ADD VARIANT x INT",
+            "cannot add a variant to type payload_domain: it is a domain, not a union",
+        ),
+        (
+            "ALTER TYPE point ADD VARIANT x INT",
+            "cannot add a variant to type point: it is a struct, not a union",
+        ),
+        (
+            "ALTER TYPE mood ADD VARIANT x INT",
+            "cannot add a variant to type mood: it is an enum, not a union",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT n TEXT",
+            "variant n of type payload already exists",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT N INT",
+            "variant N of type payload already exists",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT \"s\" INT",
+            "variant s of type payload already exists",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x nosuch",
+            "unknown datatype for variant x of type payload: \"nosuch\"",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x INT[]",
+            "the type of variant x cannot be an array",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x point[]",
+            "the type of variant x cannot be an array",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x VARCHAR(3)",
+            "the type of variant x cannot have parameters",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x payload",
+            "the type of variant x cannot hold a value of type payload itself: payload",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x payload_domain",
+            "the type of variant x cannot hold a value of type payload itself: payload_domain",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x holder",
+            "the type of variant x cannot hold a value of type payload itself: holder",
+        ),
+        (
+            "ALTER TYPE payload ADD VARIANT x far",
+            "the type of variant x cannot hold a value of type payload itself: far",
+        ),
+        // The other statements of ALTER TYPE are for an enum type.
+        (
+            "ALTER TYPE payload ADD VALUE 'x'",
+            "type payload is not an enum",
+        ),
+        (
+            "ALTER TYPE payload RENAME VALUE 'n' TO 'm'",
+            "type payload is not an enum",
+        ),
+        // A variant can only be added after the others.
+        ("ALTER TYPE payload DROP VARIANT n", "syntax error"),
+        ("ALTER TYPE payload RENAME VARIANT n TO m", "expected VALUE"),
+        (
+            "ALTER TYPE payload ADD VARIANT x INT, y INT",
+            "syntax error",
+        ),
+        ("ALTER TYPE payload ADD VARIANT x", "expected type"),
+    ] {
+        let error = error_of(&conn, sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+        assert_eq!(rows(&conn, types), before, "{sql}");
+    }
+    assert_eq!(rows(&conn, ROWS_OF_T).len(), 2);
+}
+
+#[test]
+fn if_not_exists_adds_only_a_name_that_the_type_does_not_have() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    run(
+        &conn,
+        &[
+            // The type of the variant is not compared: the name decides.
+            "ALTER TYPE payload ADD VARIANT IF NOT EXISTS n BLOB",
+            "ALTER TYPE payload ADD VARIANT IF NOT EXISTS S BLOB",
+            "ALTER TYPE payload ADD VARIANT IF NOT EXISTS b BLOB",
+            "ALTER TYPE payload ADD VARIANT IF NOT EXISTS b BLOB",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+    );
+    // The type must still be a union, and the new type must still exist.
+    let error = error_of(&conn, "ALTER TYPE nosuch ADD VARIANT IF NOT EXISTS n INT");
+    assert!(error.contains("no such type: nosuch"), "{error}");
+    let error = error_of(
+        &conn,
+        "ALTER TYPE payload ADD VARIANT IF NOT EXISTS x nosuch",
+    );
+    assert!(error.contains("unknown datatype"), "{error}");
+}
+
+/// The statement adds its text to the stored statement of the type. The
+/// text of the variants that the type had is not written again, so a name
+/// that CREATE TYPE stored with quotes keeps the text that it has.
+#[test]
+fn add_variant_keeps_the_stored_text_of_the_type() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(
+        &conn,
+        &[
+            "CREATE TYPE point AS STRUCT(x INT, y INT)",
+            "CREATE TYPE u AS UNION(a INT, \"b c\" TEXT, key BLOB, p \"point\")",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, c u) STRICT",
+            "INSERT INTO t VALUES (1, union_value('\"b c\"', 'x'))",
+            "INSERT INTO t VALUES (2, union_value('\"key\"', x'01'))",
+            "ALTER TYPE u ADD VARIANT d INT",
+            "ALTER TYPE u ADD VARIANT \"quoted\" \"point\"",
+            "ALTER TYPE u ADD VARIANT Mixed TEXT",
+            "INSERT INTO t VALUES (3, union_value('d', 5))",
+            "INSERT INTO t VALUES (4, union_value('quoted', struct_pack(1, 2)))",
+            "INSERT INTO t VALUES (5, union_value('mixed', 'm'))",
+        ],
+    );
+    let stored = "CREATE TYPE u AS UNION(a INT, \"b c\" TEXT, \"key\" BLOB, p \"\"\"point\"\"\", \
+                  d INT, quoted point, Mixed TEXT)";
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT sql FROM __turso_internal_types WHERE name = 'u'"
+        ),
+        [stored]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, union_tag(c) FROM t ORDER BY id"),
+        ["1|\"b c\"", "2|\"key\"", "3|d", "4|quoted", "5|Mixed"]
+    );
+    // A name is the same name with and without quotes and in another case.
+    for sql in [
+        "ALTER TYPE u ADD VARIANT \"b c\" INT",
+        "ALTER TYPE u ADD VARIANT key INT",
+        "ALTER TYPE u ADD VARIANT \"KEY\" INT",
+        "ALTER TYPE u ADD VARIANT \"D\" INT",
+        "ALTER TYPE u ADD VARIANT mixed INT",
+    ] {
+        let error = error_of(&conn, sql);
+        assert!(error.contains("already exists"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn sqlite_dialect_refuses_add_variant() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        ":memory:",
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = connect(&db);
+    let error = error_of(&conn, "ALTER TYPE payload ADD VARIANT b BLOB");
+    assert!(error.contains("not supported in SQLite mode"), "{error}");
+}
+
+/// A statement that was compiled before the type got a variant has the old
+/// names of the variants. The schema cookie changes, so the statement is
+/// compiled again when it next starts.
+#[test]
+fn a_statement_compiled_before_add_variant_knows_the_new_variant() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("statements.db");
+    let db = open(path.to_str().unwrap());
+    let conn = connect(&db);
+    let other = connect(&db);
+    run(&conn, PAYLOAD);
+
+    let tags_sql = "SELECT id, union_tag(p), p.n FROM t ORDER BY id";
+    let mut tags = conn.prepare(tags_sql).unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (?, union_value('n', ?))")
+        .unwrap();
+    let mut other_tags = other.prepare(tags_sql).unwrap();
+    let mut other_insert = other
+        .prepare("INSERT INTO t VALUES (?, union_value('s', ?))")
+        .unwrap();
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n|7", "2|s|NULL"]);
+    assert_eq!(collect(&mut other_tags).unwrap(), ["1|n|7", "2|s|NULL"]);
+    tags.reset().unwrap();
+    other_tags.reset().unwrap();
+
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+        ],
+    );
+
+    let expected = ["1|n|7", "2|s|NULL", "3|b|NULL"];
+    assert_eq!(collect(&mut tags).unwrap(), expected);
+    assert_eq!(collect(&mut other_tags).unwrap(), expected);
+    insert
+        .bind_at(1.try_into().unwrap(), Value::from_i64(4))
+        .unwrap();
+    insert
+        .bind_at(2.try_into().unwrap(), Value::from_i64(40))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    other_insert
+        .bind_at(1.try_into().unwrap(), Value::from_i64(5))
+        .unwrap();
+    other_insert
+        .bind_at(2.try_into().unwrap(), Value::build_text("five"))
+        .unwrap();
+    other_insert.run_ignore_rows().unwrap();
+    // The other connection writes the new variant too.
+    run(
+        &other,
+        &["INSERT INTO t VALUES (6, union_value('b', x'02'))"],
+    );
+    assert_eq!(
+        rows(&conn, ROWS_OF_T),
+        [
+            "1|n|00020107",
+            "2|s|01021374776F",
+            "3|b|02020E01",
+            "4|n|00020128",
+            "5|s|01021566697665",
+            "6|b|02020E02",
+        ]
+    );
+    assert_eq!(rows(&other, ROWS_OF_T), rows(&conn, ROWS_OF_T));
+}
+
+#[test]
+fn rollback_removes_the_variant() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("rollback.db");
+    let db = open(path.to_str().unwrap());
+    let conn = connect(&db);
+    let other = connect(&db);
+    run(&conn, PAYLOAD);
+    let before = rows(&conn, ROWS_OF_T);
+    let type_before = rows(&conn, TYPE_OF_PAYLOAD);
+    let tags_sql = "SELECT id, union_tag(p) FROM t ORDER BY id";
+    let mut tags = conn.prepare(tags_sql).unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (?, union_value('n', ?))")
+        .unwrap();
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s"]);
+    tags.reset().unwrap();
+
+    run(
+        &conn,
+        &[
+            "BEGIN",
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+        ],
+    );
+    // In the transaction, the statement that was compiled before it reads
+    // the new variant.
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s", "3|b"]);
+    tags.reset().unwrap();
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+    );
+    // The other connection does not see a change that is not committed.
+    assert_eq!(rows(&other, ROWS_OF_T), before);
+    let error = error_of(&other, "SELECT p.b FROM t");
+    assert!(error.contains("no such variant 'b'"), "{error}");
+    run(&conn, &["ROLLBACK"]);
+
+    for conn in [&conn, &other] {
+        assert_eq!(rows(conn, TYPE_OF_PAYLOAD), type_before);
+        assert_eq!(rows(conn, ROWS_OF_T), before);
+        let error = error_of(conn, "INSERT INTO t VALUES (3, union_value('b', x'01'))");
+        assert!(error.contains("unknown variant 'b'"), "{error}");
+        let error = error_of(conn, "SELECT p.b FROM t");
+        assert!(error.contains("no such variant 'b'"), "{error}");
+    }
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s"]);
+    insert
+        .bind_at(1.try_into().unwrap(), Value::from_i64(3))
+        .unwrap();
+    insert
+        .bind_at(2.try_into().unwrap(), Value::from_i64(30))
+        .unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(
+        rows(&conn, ROWS_OF_T),
+        ["1|n|00020107", "2|s|01021374776F", "3|n|0002011E"]
+    );
+
+    // A savepoint gives the variant back in the same way.
+    run(
+        &conn,
+        &[
+            "SAVEPOINT before_variant",
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (4, union_value('b', x'01'))",
+            "ROLLBACK TO before_variant",
+        ],
+    );
+    assert_eq!(rows(&conn, TYPE_OF_PAYLOAD), type_before);
+    let error = error_of(&conn, "INSERT INTO t VALUES (4, union_value('b', x'01'))");
+    assert!(error.contains("unknown variant 'b'"), "{error}");
+    run(&conn, &["RELEASE before_variant"]);
+
+    // After the rollback, the same variant can be added again, and it takes
+    // the position that the rolled back one had.
+    run(
+        &conn,
+        &[
+            "BEGIN",
+            "ALTER TYPE payload ADD VARIANT c TEXT",
+            "INSERT INTO t VALUES (4, union_value('c', 'x'))",
+            "COMMIT",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &other,
+            "SELECT id, union_tag(p), hex(p) FROM t WHERE id = 4"
+        ),
+        ["4|c|02020F78"]
+    );
+}
+
+#[test]
+fn the_variant_is_there_after_the_database_is_opened_again() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("reopen.db");
+    let path = path.to_str().unwrap();
+    let expected = ["1|n|00020107", "2|s|01021374776F", "3|b|02020E01"];
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        run(&conn, PAYLOAD);
+        run(
+            &conn,
+            &[
+                "ALTER TYPE payload ADD VARIANT b BLOB",
+                "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+            ],
+        );
+        assert_eq!(rows(&conn, ROWS_OF_T), expected);
+        conn.close().unwrap();
+    }
+    let db = open(path);
+    let conn = connect(&db);
+    assert_eq!(rows(&conn, ROWS_OF_T), expected);
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+    );
+    run(
+        &conn,
+        &[
+            "INSERT INTO t VALUES (4, union_value('b', x'02'))",
+            "ALTER TYPE payload ADD VARIANT c TEXT",
+            "INSERT INTO t VALUES (5, union_value('c', 'x'))",
+        ],
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id FROM t WHERE union_tag(p) IN ('b', 'c')"),
+        ["3", "4", "5"]
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+#[test]
+fn add_variant_works_with_mvcc() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mvcc.db");
+    let path = path.to_str().unwrap();
+    {
+        let db = open(path);
+        let conn = connect(&db);
+        rows(&conn, "PRAGMA journal_mode = 'mvcc'");
+        run(&conn, PAYLOAD);
+        let other = connect(&db);
+        let before = rows(&other, ROWS_OF_T);
+        run(
+            &conn,
+            &[
+                "ALTER TYPE payload ADD VARIANT b BLOB",
+                "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+                "BEGIN CONCURRENT",
+                "ALTER TYPE payload ADD VARIANT c TEXT",
+                "INSERT INTO t VALUES (4, union_value('c', 'x'))",
+            ],
+        );
+        assert_eq!(rows(&other, ROWS_OF_T).len(), before.len() + 1);
+        run(&conn, &["ROLLBACK"]);
+        assert_eq!(
+            rows(&conn, TYPE_OF_PAYLOAD),
+            ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB)"]
+        );
+        let error = error_of(&conn, "INSERT INTO t VALUES (4, union_value('c', 'x'))");
+        assert!(error.contains("unknown variant 'c'"), "{error}");
+        run(
+            &conn,
+            &[
+                "BEGIN",
+                "ALTER TYPE payload ADD VARIANT c TEXT",
+                "INSERT INTO t VALUES (4, union_value('c', 'x'))",
+                "COMMIT",
+            ],
+        );
+        run(&other, &["INSERT INTO t VALUES (5, union_value('c', 'y'))"]);
+        rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(rows(&other, ROWS_OF_T), rows(&conn, ROWS_OF_T));
+        drop(other);
+        conn.close().unwrap();
+    }
+    let db = open(path);
+    let conn = connect(&db);
+    assert_eq!(
+        rows(&conn, ROWS_OF_T),
+        [
+            "1|n|00020107",
+            "2|s|01021374776F",
+            "3|b|02020E01",
+            "4|c|03020F78",
+            "5|c|03020F79",
+        ]
+    );
+}
+
+const CHILD_TEST: &str = "alter_type_add_variant::add_variant_child_process";
+const CHILD_PATH: &str = "TURSO_ADD_VARIANT_DB_PATH";
+
+fn multiprocess_opts() -> DatabaseOpts {
+    DatabaseOpts::new().with_multiprocess_wal(true)
+}
+
+/// A second process reads a variant that this process added, and this
+/// process reads a variant that the second process added.
+#[test]
+fn another_process_reads_and_adds_a_variant() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("processes.db");
+    let path = path.to_str().unwrap();
+    let db = open_with(path, multiprocess_opts());
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    let tags_sql = "SELECT id, union_tag(p) FROM t ORDER BY id";
+    let mut tags = conn.prepare(tags_sql).unwrap();
+    assert_eq!(collect(&mut tags).unwrap(), ["1|n", "2|s"]);
+    tags.reset().unwrap();
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT b BLOB",
+            "INSERT INTO t VALUES (3, union_value('b', x'01'))",
+        ],
+    );
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(CHILD_TEST)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_PATH, path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed: stdout={}; stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The statement was compiled before both changes of the type.
+    let expected = ["1|n", "2|s", "3|b", "4|b", "5|c"];
+    assert_eq!(collect(&mut tags).unwrap(), expected);
+    assert_eq!(rows(&conn, tags_sql), expected);
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        ["CREATE TYPE payload AS UNION(n INT, s TEXT, b BLOB, c TEXT)"]
+    );
+    run(&conn, &["INSERT INTO t VALUES (6, union_value('c', 'z'))"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+#[test]
+fn add_variant_child_process() {
+    let Some(path) = std::env::var_os(CHILD_PATH) else {
+        return;
+    };
+    let db = open_with(path.to_str().unwrap(), multiprocess_opts());
+    let conn = connect(&db);
+    assert_eq!(
+        rows(&conn, ROWS_OF_T),
+        ["1|n|00020107", "2|s|01021374776F", "3|b|02020E01"]
+    );
+    run(
+        &conn,
+        &[
+            "INSERT INTO t VALUES (4, union_value('b', x'02'))",
+            "ALTER TYPE payload ADD VARIANT c TEXT",
+            "INSERT INTO t VALUES (5, union_value('c', 'y'))",
+        ],
+    );
+}
+
+/// The types of a connection are the types of its main database. A table of
+/// an attached database or of the temporary database that uses a type of the
+/// main database gets the new variant with it. The file of the attached
+/// database has no types of its own for these columns: the statement does
+/// not write to it, and the rows are read with the types of the database
+/// that the file is attached to.
+#[test]
+fn tables_of_other_databases_use_the_types_of_the_main_database() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main.db");
+    let attached = dir.path().join("attached.db");
+    {
+        let db = open_with(
+            main.to_str().unwrap(),
+            DatabaseOpts::new().with_attach(true),
+        );
+        let conn = connect(&db);
+        run(&conn, PAYLOAD);
+        run(
+            &conn,
+            &[
+                &format!("ATTACH '{}' AS aux", attached.display()),
+                "CREATE TABLE aux.a(id INTEGER PRIMARY KEY, p payload) STRICT",
+                "CREATE INDEX aux.a_tag ON a(union_tag(p))",
+                "CREATE TEMP TABLE tmp(id INTEGER PRIMARY KEY, p payload) STRICT",
+                "INSERT INTO aux.a VALUES (1, union_value('n', 1))",
+                "INSERT INTO tmp VALUES (1, union_value('s', 'x'))",
+                "ALTER TYPE payload ADD VARIANT b BLOB",
+                "INSERT INTO aux.a VALUES (2, union_value('b', x'01'))",
+                "INSERT INTO tmp VALUES (2, union_value('b', x'02'))",
+            ],
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT id, union_tag(p), hex(p) FROM aux.a ORDER BY id"
+            ),
+            ["1|n|000209", "2|b|02020E01"]
+        );
+        assert_eq!(
+            rows(&conn, "SELECT id FROM aux.a WHERE union_tag(p) = 'b'"),
+            ["2"]
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT id, union_tag(p), hex(p) FROM tmp ORDER BY id"
+            ),
+            ["1|s|01020F78", "2|b|02020E02"]
+        );
+        // The name of the type has no database before it.
+        let error = error_of(&conn, "ALTER TYPE aux.payload ADD VARIANT c TEXT");
+        assert!(error.contains("syntax error"), "{error}");
+        // The attached file has no table of types.
+        let error = error_of(&conn, "SELECT count(*) FROM aux.__turso_internal_types");
+        assert!(error.contains("no such table"), "{error}");
+        conn.close().unwrap();
+    }
+}
+
+/// What is built on a union type takes the new variant: a union and a struct
+/// that hold it, a domain and an array of it, and the expressions of indexes,
+/// generated columns, CHECK constraints, views and triggers.
+#[test]
+fn what_uses_the_type_gets_the_variant() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(
+        &conn,
+        &[
+            "CREATE TYPE point AS STRUCT(x INT, y INT)",
+            "CREATE TYPE payload AS UNION(n INT, s TEXT)",
+            "CREATE TYPE outer_u AS UNION(wrapped payload, k INT)",
+            "CREATE TYPE holder AS STRUCT(id INT, p payload)",
+            "CREATE DOMAIN payload_domain AS payload",
+            "CREATE TABLE t(\
+                id INTEGER PRIMARY KEY, \
+                p payload CHECK (union_tag(p) IN ('n', 's', 'pt')), \
+                tag TEXT GENERATED ALWAYS AS (union_tag(p)) VIRTUAL, \
+                o outer_u, \
+                h holder, \
+                d payload_domain, \
+                arr payload[]\
+             ) STRICT",
+            "CREATE INDEX t_tag ON t(union_tag(p))",
+            "CREATE INDEX t_n ON t(union_extract(p, 'n'))",
+            "CREATE INDEX t_generated ON t(tag)",
+            "CREATE INDEX t_partial ON t(id) WHERE union_tag(p) = 's'",
+            "CREATE VIEW v AS SELECT id, union_tag(p) AS tag FROM t",
+            "CREATE TABLE log(id INTEGER PRIMARY KEY, tag TEXT)",
+            "CREATE TRIGGER t_log AFTER INSERT ON t BEGIN \
+                INSERT INTO log(tag) VALUES (union_tag(new.p)); \
+             END",
+            "INSERT INTO t(id, p) VALUES (1, union_value('n', 7))",
+            "INSERT INTO t(id, p, o) VALUES \
+                (2, union_value('s', 'two'), union_value('wrapped', union_value('s', 'in')))",
+        ],
+    );
+    let columns = "SELECT id, hex(p), tag, hex(o), hex(h), hex(d), arr FROM t WHERE id <= 2 \
+                   ORDER BY id";
+    let before = rows(&conn, columns);
+
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT pt point",
+            "INSERT INTO t(id, p, o) VALUES \
+                (3, union_value('pt', struct_pack(1, 2)), \
+                 union_value('wrapped', union_value('pt', struct_pack(3, 4))))",
+            "UPDATE t SET \
+                h = struct_pack(9, (SELECT p FROM t WHERE id = 3)), \
+                d = (SELECT p FROM t WHERE id = 3), \
+                arr = ARRAY[p, (SELECT p FROM t WHERE id = 1)] \
+             WHERE id = 3",
+        ],
+    );
+    assert_eq!(rows(&conn, columns), before);
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT hex(p), tag, p.pt.x, p.pt.y, hex(o), hex(h), hex(d), arr FROM t WHERE id = 3"
+        ),
+        [
+            "02021403090102|pt|1|2|00021C0202160301010304|03011A0902021403090102|02021403090102|\
+             {\"X'02021403090102'\",\"X'00020107'\"}"
+        ]
+    );
+    // The union in a union and in a struct: the value in them starts with
+    // the position of the new variant. The engine does not resolve the
+    // variants of a value that it takes out of another value, so the test
+    // reads the bytes.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT union_tag(o), hex(o.wrapped), hex(h.p), hex(arr[1]) FROM t WHERE id = 3"
+        ),
+        ["wrapped|0202160301010304|02021403090102|02021403090102"]
+    );
+    assert_eq!(rows(&conn, "SELECT id FROM t WHERE tag = 'pt'"), ["3"]);
+    assert_eq!(
+        rows(&conn, "SELECT id FROM t WHERE union_tag(p) = 'pt'"),
+        ["3"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT tag FROM v ORDER BY id"),
+        ["n", "s", "pt"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT tag FROM log ORDER BY id"),
+        ["n", "s", "pt"]
+    );
+    // A CHECK constraint that names the variants is not changed with the
+    // type: it refuses a variant that it does not name.
+    run(&conn, &["ALTER TYPE payload ADD VARIANT extra INT"]);
+    let error = error_of(
+        &conn,
+        "INSERT INTO t(id, p) VALUES (4, union_value('extra', 1))",
+    );
+    assert!(error.contains("CHECK constraint failed"), "{error}");
+    // The type that the new variant has cannot be dropped any more.
+    let error = error_of(&conn, "DROP TYPE point");
+    assert!(error.contains("type payload depends on it"), "{error}");
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
+/// A stored value has one byte for the position of its variant, so a type
+/// has at most 256 variants.
+#[test]
+fn a_type_takes_256_variants_and_no_more() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    let variants: Vec<String> = (0..254).map(|i| format!("v{i} INT")).collect();
+    run(
+        &conn,
+        &[
+            &format!("CREATE TYPE wide AS UNION({})", variants.join(", ")),
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, w wide) STRICT",
+            "INSERT INTO t VALUES (1, union_value('v253', 1))",
+            "ALTER TYPE wide ADD VARIANT v254 INT",
+            "ALTER TYPE wide ADD VARIANT v255 TEXT",
+            "INSERT INTO t VALUES (2, union_value('v255', 'last'))",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, union_tag(w), hex(w), w.v255 FROM t ORDER BY id"
+        ),
+        ["1|v253|FD0209|NULL", "2|v255|FF02156C617374|last"]
+    );
+    for sql in [
+        "ALTER TYPE wide ADD VARIANT v256 INT",
+        "ALTER TYPE wide ADD VARIANT IF NOT EXISTS v256 INT",
+    ] {
+        let error = error_of(&conn, sql);
+        assert!(
+            error.contains("UNION type cannot have more than 256 variants: type wide has 256"),
+            "{sql}: {error}"
+        );
+    }
+    // A name that the type has is not added, so the limit does not apply.
+    run(
+        &conn,
+        &["ALTER TYPE wide ADD VARIANT IF NOT EXISTS v255 INT"],
+    );
+    assert_eq!(
+        rows(&conn, "SELECT union_tag(w) FROM t ORDER BY id"),
+        ["v253", "v255"]
+    );
+}
+
+#[test]
+fn each_table_that_uses_the_type_gets_the_variant() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(&conn, &["CREATE TYPE payload AS UNION(n INT, s TEXT)"]);
+    let tables = 24;
+    for i in 0..tables {
+        run(
+            &conn,
+            &[
+                &format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, p payload) STRICT"),
+                &format!("CREATE INDEX t{i}_tag ON t{i}(union_tag(p))"),
+                &format!("INSERT INTO t{i} VALUES (1, union_value('n', {i}))"),
+            ],
+        );
+    }
+    run(&conn, &["ALTER TYPE payload ADD VARIANT b BLOB"]);
+    for i in 0..tables {
+        run(
+            &conn,
+            &[&format!(
+                "INSERT INTO t{i} VALUES (2, union_value('b', x'{i:02X}'))"
+            )],
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                &format!("SELECT id, union_tag(p), p.n, hex(p.b) FROM t{i} ORDER BY id")
+            ),
+            [format!("1|n|{i}|"), format!("2|b|NULL|{i:02X}")]
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                &format!("SELECT id FROM t{i} WHERE union_tag(p) = 'b'")
+            ),
+            ["2"]
+        );
+    }
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
