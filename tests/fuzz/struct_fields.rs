@@ -333,6 +333,14 @@ mod struct_fields_fuzz {
         UniqueUnion,
     }
 
+    /// A field that is not a struct: the expression that reads it, the type and
+    /// the position of each field on the way, the positions alone, and the
+    /// type of the field.
+    type Leaf = (String, Vec<(usize, usize)>, Vec<usize>, Ty);
+
+    /// What a read of a row gives by the model.
+    type ExpectedOf = Box<dyn Fn(&Row) -> Val>;
+
     #[derive(Clone, Debug)]
     struct Row {
         c: Option<Vec<Val>>,
@@ -755,12 +763,7 @@ mod struct_fields_fuzz {
 
         /// The path to a field of a value of the type `ty` that is not a
         /// struct, as positions and as an expression on `base`.
-        fn random_leaf(
-            &self,
-            rng: &mut ChaCha8Rng,
-            mut ty: usize,
-            base: &str,
-        ) -> Option<(String, Vec<(usize, usize)>, Vec<usize>, Ty)> {
+        fn random_leaf(&self, rng: &mut ChaCha8Rng, mut ty: usize, base: &str) -> Option<Leaf> {
             let mut sql = base.to_string();
             let mut fields = Vec::new();
             let mut path = Vec::new();
@@ -1438,7 +1441,7 @@ mod struct_fields_fuzz {
                 // The reads of `u`: its variant, and the value or the fields
                 // of each variant.
                 let mut u_sql = vec!["union_tag(u)".to_string()];
-                let mut u_expected: Vec<Box<dyn Fn(&Row) -> Val>> = Vec::new();
+                let mut u_expected: Vec<ExpectedOf> = Vec::new();
                 let variants = model.union.clone();
                 u_expected.push(Box::new(move |row: &Row| match &row.u {
                     Some((at, _)) => Val::Text(variants[*at].name.clone()),
