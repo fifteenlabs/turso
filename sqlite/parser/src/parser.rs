@@ -13842,7 +13842,9 @@ mod tests {
                 field("\"a b\"", "\"my type\""),
                 false,
             ),
-            // A keyword is a name of a variant, as in CREATE TYPE.
+            // The parser reads a keyword that is no reserved word as a
+            // name, as in CREATE TYPE. The translation refuses it, because
+            // the variant would keep quotes in its name.
             (
                 "ALTER TYPE payload ADD VARIANT key INT",
                 field("key", "INT"),

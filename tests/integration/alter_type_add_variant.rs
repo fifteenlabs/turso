@@ -372,6 +372,80 @@ fn add_variant_keeps_the_stored_text_of_the_type() {
     }
 }
 
+/// The schema keeps the quotes of a variant whose name is stored with
+/// quotes: CREATE TYPE makes the variant `key` with the name `"key"`. A
+/// variant cannot be renamed or dropped, so ADD VARIANT refuses a name that
+/// would get quotes: a keyword, a name with other characters than letters,
+/// digits and `_`, and the empty name.
+#[test]
+fn add_variant_refuses_a_name_that_is_stored_with_quotes() {
+    let db = open(":memory:");
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    let before = rows(&conn, TYPE_OF_PAYLOAD);
+    for name in [
+        "key",
+        "first",
+        "last",
+        "action",
+        "row",
+        "match",
+        "view",
+        "filter",
+        "range",
+        "window",
+        "query",
+        "plan",
+        "database",
+        "column",
+        "left",
+        "right",
+        "full",
+        "offset",
+        "replace",
+        "like",
+        "Key",
+        "\"key\"",
+        "`key`",
+        "\"select\"",
+        "\"table\"",
+        "É",
+        "\"b c\"",
+        "\"\"",
+        "\"1a\"",
+        "\"a\"\"b\"",
+        "\"a)\"",
+        "\"a--\"",
+        "\"x INT, y\"",
+    ] {
+        let sql = format!("ALTER TYPE payload ADD VARIANT {name} INT");
+        let error = error_of(&conn, &sql);
+        assert!(
+            error.contains("the name is a keyword or needs quotes"),
+            "{sql}: {error}"
+        );
+        assert_eq!(rows(&conn, TYPE_OF_PAYLOAD), before, "{sql}");
+    }
+    // A name that needs no quotes can be written with them.
+    run(
+        &conn,
+        &[
+            "ALTER TYPE payload ADD VARIANT \"google_contact\" TEXT",
+            "ALTER TYPE payload ADD VARIANT `Other_2` TEXT",
+            "INSERT INTO t VALUES (3, union_value('google_contact', 'g'))",
+            "INSERT INTO t VALUES (4, union_value('other_2', 'o'))",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT id, p.google_contact, p.other_2 FROM t WHERE union_tag(p) IN \
+             ('google_contact', 'Other_2') ORDER BY id"
+        ),
+        ["3|g|NULL", "4|NULL|o"]
+    );
+}
+
 /// The row of a type has the name that CREATE TYPE stored. The statement
 /// finds the type when its name is written with quotes or in another case,
 /// and it must then change the row of the type and not add a second row.
