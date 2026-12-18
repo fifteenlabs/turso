@@ -239,6 +239,10 @@ pub struct StructFieldDef {
     pub name: String,
     pub base_affinity: Affinity,
     pub type_name: String,
+    /// `ALTER TYPE ... DROP FIELD` dropped the field. Its position stays in
+    /// the type, because a stored value reads each field by its position.
+    /// The field has no name and no type, and no expression finds it.
+    pub dropped: bool,
 }
 
 /// Definition for a STRUCT composite type.
@@ -722,7 +726,7 @@ impl TypeDef {
             sd.fields
                 .iter()
                 .enumerate()
-                .find(|(_, f)| f.name.eq_ignore_ascii_case(name))
+                .find(|(_, f)| !f.dropped && f.name.eq_ignore_ascii_case(name))
         })
     }
 
@@ -788,9 +792,17 @@ impl TypeDef {
                             name: f.name.to_string(),
                             base_affinity: Affinity::affinity(&type_name),
                             type_name,
+                            dropped: f.is_dropped(),
                         }
                     })
                     .try_collect()?;
+                // DROP FIELD does not drop the last field, so only a
+                // statement that someone wrote has no field.
+                if struct_fields.iter().all(|field| field.dropped) {
+                    return Err(crate::LimboError::ParseError(format!(
+                        "STRUCT type {type_name} must have a field that is not DROPPED"
+                    )));
+                }
                 Self {
                     name: type_name.to_string(),
                     key: type_key::TypeKey::parse(type_name),
@@ -820,6 +832,13 @@ impl TypeDef {
                         "UNION type cannot have more than {} variants (got {})",
                         Self::MAX_UNION_VARIANTS,
                         fields.len()
+                    )));
+                }
+                // A value of a union type stores the position of its variant,
+                // and no statement drops a variant.
+                if fields.iter().any(ast::TypeField::is_dropped) {
+                    return Err(crate::LimboError::ParseError(format!(
+                        "UNION type {type_name} cannot have DROPPED in the place of a variant"
                     )));
                 }
                 let variants: Vec<UnionVariantDef> = fields

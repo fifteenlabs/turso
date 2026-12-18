@@ -1,3 +1,4 @@
+mod alter_struct;
 mod sqlite_schema_alter_rows;
 mod sqlite_schema_rows;
 
@@ -3389,6 +3390,10 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
             let field_strs: Vec<String> = fields
                 .iter()
                 .map(|f| {
+                    // The place of a dropped field has no name and no type.
+                    if f.is_dropped() {
+                        return "DROPPED".to_string();
+                    }
                     format!(
                         "{} {}",
                         quote_ident(f.name.as_str()),
@@ -3416,6 +3421,11 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
             type_sql_text(&pieces)?
         }
         ast::CreateTypeBody::Union(fields) => {
+            if fields.iter().any(ast::TypeField::is_dropped) {
+                bail_parse_error!(
+                    "UNION type {name} cannot have DROPPED in the place of a variant"
+                );
+            }
             let variant_strs: Vec<String> = fields
                 .iter()
                 .map(|f| {
@@ -3736,6 +3746,9 @@ pub fn translate_alter_type(
             program,
         );
     }
+    if alter_struct::is_field_change(body) {
+        return alter_struct::translate(&row_name, type_def, body, resolver, connection, program);
+    }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
         bail_parse_error!("type {shown} is not an enum");
     };
@@ -3858,7 +3871,7 @@ fn translate_add_union_variant(
             union_def.variants.len()
         );
     }
-    check_new_variant_type(row_name, &shown, variant, resolver)?;
+    check_new_member_type("variant", row_name, &shown, variant, resolver)?;
 
     let sql = union_sql_with_variant(type_def, variant, resolver)?;
 
@@ -3929,50 +3942,64 @@ fn union_sql_with_variant(
     Ok(stmt.to_string())
 }
 
-/// Checks the type of a variant that `ALTER TYPE ... ADD VARIANT` adds to the
-/// union type with the key `union_key`. The type must exist, and it must not
-/// hold a value of the union type itself, which no value could end.
-fn check_new_variant_type(
-    union_key: &str,
+/// Checks the type of a variant that `ALTER TYPE ... ADD VARIANT` adds to a
+/// union type, or of a field that `ALTER TYPE ... ADD FIELD` adds to a struct
+/// type. `member` is "variant" or "field", and `type_key` is the key of the
+/// union or struct type. The type of the member must exist, and it must not
+/// hold a value of the type itself, which no value could end.
+fn check_new_member_type(
+    member: &str,
+    type_key: &str,
     shown: &str,
-    variant: &ast::TypeField,
+    new_member: &ast::TypeField,
     resolver: &Resolver,
 ) -> Result<()> {
-    let variant_name = variant.name.as_str();
-    let written = &variant.field_type;
-    // CREATE TYPE stores only the name of the type of a variant. A size or
-    // an array would be lost without an error.
+    let member_name = new_member.name.as_str();
+    let written = &new_member.field_type;
+    // CREATE TYPE stores only the name of the type of a variant or a field.
+    // A size or an array would be lost without an error.
     if written.size.is_some() {
         bail_parse_error!(
-            "the type of variant {variant_name} cannot have parameters: {}",
+            "the type of {member} {member_name} cannot have parameters: {}",
             written.name
         );
     }
     if written.is_array() {
         bail_parse_error!(
-            "the type of variant {variant_name} cannot be an array: {}",
+            "the type of {member} {member_name} cannot be an array: {}",
             written.name
         );
     }
     let schema = resolver.schema();
-    let registry_key = type_registry_key(union_key);
     let written_name = column_declared_type(&written.name);
-    let written_key = type_registry_key(&written_name);
-    if schema.type_registry().get(&written_key).is_none()
+    if schema
+        .type_registry()
+        .get(&type_registry_key(&written_name))
+        .is_none()
         && !crate::util::is_builtin_strict_type(&written_name)
     {
         bail_parse_error!(
-            "unknown datatype for variant {variant_name} of type {shown}: \"{written_name}\""
+            "unknown datatype for {member} {member_name} of type {shown}: \"{written_name}\""
         );
     }
-    let mut pending = vec![written_key];
+    if type_holds_type(schema, &written_name, &type_registry_key(type_key)) {
+        bail_parse_error!(
+            "the type of {member} {member_name} cannot hold a value of type {shown} itself: {}",
+            written.name
+        );
+    }
+    Ok(())
+}
+
+/// Whether the type with the name `declared` is the type `registry_key`, or
+/// holds a value of it: as a field, as a variant, as the base of a domain, or
+/// through a type that holds it.
+fn type_holds_type(schema: &Schema, declared: &str, registry_key: &str) -> bool {
+    let mut pending = vec![type_registry_key(declared)];
     let mut seen = std::collections::HashSet::new();
     while let Some(key) = pending.pop() {
         if key == registry_key {
-            bail_parse_error!(
-                "the type of variant {variant_name} cannot hold a value of type {shown} itself: {}",
-                written.name
-            );
+            return true;
         }
         if !seen.insert(key.clone()) {
             continue;
@@ -3982,7 +4009,7 @@ fn check_new_variant_type(
             pending.extend(type_names.into_iter().map(type_registry_key));
         }
     }
-    Ok(())
+    false
 }
 
 /// The name of the row of a type in the catalog. It is not the name in the
@@ -4360,6 +4387,8 @@ fn type_def_references(type_def: &TypeDef) -> (Vec<&str>, Vec<&ast::Expr>) {
         TypeDefKind::Struct(StructDef { fields }) => (
             fields
                 .iter()
+                // The place of a dropped field names no type.
+                .filter(|field| !field.dropped)
                 .map(|field| field.type_name.as_str())
                 .collect(),
             Vec::new(),

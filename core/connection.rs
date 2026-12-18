@@ -1250,7 +1250,7 @@ impl Connection {
         // has. A statement that names the variant or the type fails to
         // compile against the schema that this process has, before it reads
         // the schema cookie.
-        const STALE_SCHEMA_ERRORS: [&str; 7] = [
+        const STALE_SCHEMA_ERRORS: [&str; 10] = [
             "no such table",
             "table not found",
             "unknown variant '",
@@ -1258,6 +1258,10 @@ impl Connection {
             "cannot resolve union variant '",
             "no such type: ",
             "unknown datatype for variant ",
+            // ALTER TYPE ... ADD FIELD and RENAME FIELD in another process.
+            "no such field '",
+            "cannot resolve struct field '",
+            "unknown datatype for field ",
         ];
         if !STALE_SCHEMA_ERRORS.iter().any(|text| msg.contains(text)) {
             return Ok(false);
