@@ -755,6 +755,10 @@ impl TypeDef {
         Ok(Self::from_type(ty, true, Some(stored), String::new()))
     }
 
+    /// The most variants a union type has: a stored value holds the position
+    /// of its variant in one byte.
+    pub(crate) const MAX_UNION_VARIANTS: usize = 256;
+
     /// Construct a TypeDef from a parsed CREATE TYPE statement.
     pub fn from_create_type(
         enum_ranks: &crate::type_ordering::EnumRanks,
@@ -811,9 +815,10 @@ impl TypeDef {
                 }
             }
             ast::CreateTypeBody::Union(fields) => {
-                if fields.len() > 256 {
+                if fields.len() > Self::MAX_UNION_VARIANTS {
                     return Err(crate::LimboError::ParseError(format!(
-                        "UNION type cannot have more than 256 variants (got {})",
+                        "UNION type cannot have more than {} variants (got {})",
+                        Self::MAX_UNION_VARIANTS,
                         fields.len()
                     )));
                 }

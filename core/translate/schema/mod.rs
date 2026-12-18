@@ -3809,10 +3809,6 @@ pub fn translate_alter_type(
     Ok(())
 }
 
-/// The most variants a union type has. A stored value holds the position of
-/// its variant in one byte (see `TypeDef::from_create_type`).
-const MAX_UNION_VARIANTS: usize = 256;
-
 /// Translates `ALTER TYPE ... ADD VARIANT`. A value of a union type stores
 /// the position of its variant, and the new variant gets the position after
 /// the last one, so no stored value changes: the statement stores the type
@@ -3855,9 +3851,10 @@ fn translate_add_union_variant(
         }
         bail_parse_error!("variant {variant_name} of type {shown} already exists");
     }
-    if union_def.variants.len() >= MAX_UNION_VARIANTS {
+    if union_def.variants.len() >= TypeDef::MAX_UNION_VARIANTS {
         bail_parse_error!(
-            "UNION type cannot have more than {MAX_UNION_VARIANTS} variants: type {shown} has {}",
+            "UNION type cannot have more than {} variants: type {shown} has {}",
+            TypeDef::MAX_UNION_VARIANTS,
             union_def.variants.len()
         );
     }
