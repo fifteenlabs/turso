@@ -780,6 +780,124 @@ fn add_variant_child_process() {
     );
 }
 
+const STATEMENTS_CHILD_TEST: &str = "alter_type_add_variant::run_statements_child_process";
+const CHILD_STATEMENTS: &str = "TURSO_ADD_VARIANT_STATEMENTS";
+
+/// Runs `statements`, which have `;` between them, in another process.
+fn run_in_another_process(path: &str, statements: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(STATEMENTS_CHILD_TEST)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_PATH, path)
+        .env(CHILD_STATEMENTS, statements)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed: stdout={}; stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn run_statements_child_process() {
+    let (Some(path), Ok(statements)) = (
+        std::env::var_os(CHILD_PATH),
+        std::env::var(CHILD_STATEMENTS),
+    ) else {
+        return;
+    };
+    let db = open_with(path.to_str().unwrap(), multiprocess_opts());
+    let conn = connect(&db);
+    for sql in statements.split(';') {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+/// This process has the schema in memory when another process adds a
+/// variant. A statement that names the new variant does not compile against
+/// that schema, so it fails before it reads the schema cookie. The
+/// connection then reads the schema again and compiles the statement again,
+/// as it does for a table that another process made.
+#[test]
+fn a_process_that_was_open_before_names_the_new_variant() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("open_before.db");
+    let path = path.to_str().unwrap();
+    let db = open_with(path, multiprocess_opts());
+    let conn = connect(&db);
+    run(&conn, PAYLOAD);
+    assert_eq!(rows(&conn, ROWS_OF_T).len(), 2);
+
+    // Each time, the first statement of this process after the change is
+    // the one that names what the other process made.
+    run_in_another_process(
+        path,
+        "ALTER TYPE payload ADD VARIANT c TEXT; INSERT INTO t VALUES (3, union_value('c', 'x'))",
+    );
+    run(&conn, &["INSERT INTO t VALUES (4, union_value('c', 'y'))"]);
+
+    run_in_another_process(
+        path,
+        "ALTER TYPE payload ADD VARIANT d INT; INSERT INTO t VALUES (5, union_value('d', 5))",
+    );
+    assert_eq!(rows(&conn, "SELECT id, p.d FROM t WHERE id = 5"), ["5|5"]);
+
+    run_in_another_process(
+        path,
+        "ALTER TYPE payload ADD VARIANT e INT; INSERT INTO t VALUES (6, union_value('e', 6))",
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id FROM t WHERE union_extract(p, 'e') = 6"),
+        ["6"]
+    );
+
+    // A type that the other process made is the type of a new variant, and
+    // gets a variant.
+    run_in_another_process(
+        path,
+        "CREATE TYPE point AS STRUCT(x INT, y INT); CREATE TYPE other AS UNION(a INT)",
+    );
+    run(&conn, &["ALTER TYPE payload ADD VARIANT pt point"]);
+    run_in_another_process(path, "CREATE TYPE third AS UNION(a INT)");
+    run(&conn, &["ALTER TYPE third ADD VARIANT b TEXT"]);
+
+    // This process adds a variant when its schema has not the variant that
+    // the other process added: the variant of the other process stays.
+    run_in_another_process(path, "ALTER TYPE payload ADD VARIANT f INT");
+    run(&conn, &["ALTER TYPE payload ADD VARIANT g INT"]);
+    assert_eq!(
+        rows(&conn, TYPE_OF_PAYLOAD),
+        [
+            "CREATE TYPE payload AS UNION(n INT, s TEXT, c TEXT, d INT, e INT, pt point, f INT, \
+          g INT)"
+        ]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, union_tag(p) FROM t ORDER BY id"),
+        ["1|n", "2|s", "3|c", "4|c", "5|d", "6|e"]
+    );
+    // A name that no process made is still an error.
+    let error = error_of(&conn, "INSERT INTO t VALUES (9, union_value('nosuch', 1))");
+    assert!(error.contains("unknown variant 'nosuch'"), "{error}");
+    // In a transaction that has read, the connection does not read the
+    // schema again: the statement fails until the transaction ends, as a
+    // statement that names a table of another process does.
+    run(&conn, &["BEGIN"]);
+    assert_eq!(rows(&conn, "SELECT count(*) FROM t"), ["6"]);
+    run_in_another_process(path, "ALTER TYPE payload ADD VARIANT h INT");
+    let error = error_of(&conn, "INSERT INTO t VALUES (9, union_value('h', 1))");
+    assert!(error.contains("unknown variant 'h'"), "{error}");
+    run(
+        &conn,
+        &["COMMIT", "INSERT INTO t VALUES (9, union_value('h', 1))"],
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+}
+
 /// The types of a connection are the types of its main database. A table of
 /// an attached database or of the temporary database that uses a type of the
 /// main database gets the new variant with it. The file of the attached

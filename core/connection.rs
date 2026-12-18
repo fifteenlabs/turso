@@ -1242,7 +1242,21 @@ impl Connection {
         let LimboError::ParseError(msg) = err else {
             return Ok(false);
         };
-        if !msg.contains("no such table") && !msg.contains("table not found") {
+        // Another process can also have added a variant to a union type
+        // (ALTER TYPE ... ADD VARIANT), or made the type that a new variant
+        // has. A statement that names the variant or the type fails to
+        // compile against the schema that this process has, before it reads
+        // the schema cookie.
+        const STALE_SCHEMA_ERRORS: [&str; 7] = [
+            "no such table",
+            "table not found",
+            "unknown variant '",
+            "no such variant '",
+            "cannot resolve union variant '",
+            "no such type: ",
+            "unknown datatype for variant ",
+        ];
+        if !STALE_SCHEMA_ERRORS.iter().any(|text| msg.contains(text)) {
             return Ok(false);
         }
         if self.get_tx_state() != TransactionState::None {
