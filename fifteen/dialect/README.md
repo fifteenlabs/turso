@@ -383,9 +383,33 @@ runs the same check on them against the type as it will be, and is refused
 when one fails: `cannot drop field x of type point: trigger tr writes a
 struct_pack() that has a value at the position of the field, ...`. Write
 NULL at the position in the trigger or the DEFAULT first, or use
-`struct_set()` there. The check sees in a trigger what it sees in a
-statement: an `INSERT` with one row of `VALUES`, the `SET` of an `UPDATE`
-and of `ON CONFLICT DO UPDATE`.
+`struct_set()` there.
+
+In a trigger the check reads these, for each table that the trigger writes,
+in the database of the trigger, the main database and each attached one:
+
+- an `INSERT` with one row of `VALUES`, with or without a list of columns.
+  The list can name the rowid (`rowid`, `_rowid_`, `oid`);
+- the `SET` of an `UPDATE`, also `SET (a, b) = (..., ...)`;
+- the `SET` of `ON CONFLICT DO UPDATE`.
+
+In each of them it reads `struct_pack()` in the places that are named above
+(the value itself, `union_value()`, `struct_set()`, `CASE`, `coalesce()`,
+`ifnull()`, `iif()`, `nullif()`, parentheses). It does not see, in a trigger
+or in a DEFAULT:
+
+- `INSERT ... SELECT`, also `INSERT INTO t(p) SELECT struct_pack(...)`;
+- a `VALUES` clause with more than one row;
+- a scalar subquery, as `VALUES ((SELECT struct_pack(...)))`;
+- `struct_pack()` in `CAST`, under a unary operator or as the argument of
+  another function;
+- a value for an array column, as `ARRAY[struct_pack(...)]`;
+- a view. A view writes nothing, and `INSTEAD OF` triggers are not
+  supported.
+
+A trigger that writes in one of these ways is not refused. The engine
+stores its value as it is, with the bytes at the position of the dropped
+field.
 
 `struct_set(value, 'field', new_value)` names the field, so it needs no
 care for positions. It gives a copy of `value` with `new_value` at the
@@ -426,6 +450,10 @@ of the type, or of a type that holds it as a field, as a variant or as the
 base of a domain:
 
 - a `PRIMARY KEY` or `UNIQUE` column of such a type;
+- a column of a `FOREIGN KEY`, in the child table or in the parent table,
+  also when the column on the other side is a `BLOB`: the key compares the
+  bytes of the child value with the bytes of the parent key, and a child row
+  that is written again after the change would not find its parent row;
 - an index whose key gives or uses such a value, as
   `union_extract(social, 'telegram')`, `struct_extract(o, 'inner')` or
   `hex(tg)`, and a partial index whose `WHERE` uses one;
@@ -439,6 +467,12 @@ base of a domain:
 
 The error names the key: `cannot add a field to type telegram_id: key column
 tg of table k compares whole values of the type, ...`.
+
+A column in such an expression can have its table and its database before
+it (`k.tg`, `main.k.tg`), in quotes or not. A name that can be read in two
+ways, as `k.k` in a table `k` with a column `k`, counts as a use of the
+whole value. `hex(tg) IS NULL` is a test of `tg` for NULL and refuses
+nothing.
 
 **What the check reads.** It reads the schema that the connection which
 runs the statement has: the main database, the temporary database of this
@@ -501,7 +535,10 @@ view or the trigger first and make it again after the change.
 - The keys and the `WHERE` of an index, a CHECK constraint, the expression
   of a generated column and a column default are checked with the types of
   their parts. A field of the same name of another struct type is not the
-  field, and it refuses nothing.
+  field, and it refuses nothing. A column can have its table and its
+  database before it, as `struct_extract(main.k.tg, 'chat_id')` and
+  `k.tg.chat_id`. A name that can be read in two ways is checked by the
+  name of the field only.
 - The body of a view, of a trigger and of a policy, and the CHECK of a
   domain, are checked by the name of the field only: they read several
   tables under other names, which only the binder resolves. They refuse the
@@ -521,6 +558,13 @@ enum and a domain are refused as the new type: the stored values were not
 checked against the labels of the enum or the CHECK of the domain, and the
 statement reads no value. It is for a field that loses a domain or an enum,
 and for another name of the same kind.
+
+The statement reads no stored value for a built-in type either. Between two
+built-in types of one kind it is accepted, as from `TEXT` to `date`
+or `varchar`, and from `INT` to `boolean` or `smallint`, and the stored
+values are not checked against the new type: a field of the type `date`
+then reads the text that was stored, whatever it is. Check the values with
+a query before such a change.
 
 Each other change is refused, with the way to do it:
 
@@ -628,6 +672,15 @@ These are the differences from the fork before upstream removed custom types
 - `varchar` without a size is accepted.
 - `EXPLAIN QUERY PLAN` writes `USE TEMP B-TREE FOR ORDER BY` in some places
   where it wrote `USE SORTER FOR ORDER BY`.
+- `ON UPDATE CASCADE` from a parent key of a struct or union type to a child
+  column of another struct or union type is refused when the parent key is
+  updated: `foreign key of table c cannot cascade an update of p.id to
+  column p: the column has type narrow, which does not read each value of
+  type social. Give both columns the same type`. The old frontend stored the
+  bytes of the new key in the child column, which could not read them when
+  its union had no such variant. A child column of the type of the parent
+  key, or of `BLOB`, takes the bytes as before. The other actions, and an
+  update of another column of the parent row, are not refused.
 
 ## What is not restored
 

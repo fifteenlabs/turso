@@ -3041,13 +3041,13 @@ impl InsertColumns {
 }
 
 /// A value can name an implicit rowid, which has no schema column.
-enum InsertTarget {
+pub(crate) enum InsertTarget {
     Column(usize),
     Rowid(ast::Name),
 }
 
 impl InsertTarget {
-    fn column<'a>(&self, table: &'a Table) -> Option<&'a Column> {
+    pub(crate) fn column<'a>(&self, table: &'a Table) -> Option<&'a Column> {
         match self {
             Self::Column(index) => Some(&table.columns()[*index]),
             Self::Rowid(_) => None,
@@ -3055,7 +3055,7 @@ impl InsertTarget {
     }
 }
 
-fn bind_insert_columns(
+pub(crate) fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
     num_values: usize,

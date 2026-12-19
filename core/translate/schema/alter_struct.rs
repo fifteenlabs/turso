@@ -107,9 +107,10 @@ pub(super) fn translate(
     };
     if !is_changed {
         // IF EXISTS or IF NOT EXISTS found nothing to do in the schema that
-        // this connection has. The statement still reads the database, so
-        // that it is compiled again when another process changed the type.
-        program.begin_read_operation()?;
+        // this connection has. The program of each ALTER TYPE starts a
+        // write transaction, which compares the schema cookie, so the
+        // statement is compiled again when another connection or process
+        // changed the type.
         return Ok(());
     }
     // The type is stored as the syntax tree writes it. It then reads
@@ -535,11 +536,6 @@ impl<'a> TableExprs<'a> {
         })
     }
 
-    fn column_type_named(&self, name: &str) -> Option<&'a Arc<TypeDef>> {
-        self.column(name)
-            .and_then(|column| self.column_type(column, 0))
-    }
-
     /// The struct or union type of the values of `expr`, when `expr` gives
     /// values of one.
     fn composite_type(&self, expr: &ast::Expr) -> Option<&'a Arc<TypeDef>> {
@@ -552,25 +548,16 @@ impl<'a> TableExprs<'a> {
             ast::Expr::Id(name) | ast::Expr::Name(name) => self
                 .column(name.as_str())
                 .and_then(|column| self.column_type(column, depth)),
-            // `column.field`, or `table.column`.
-            ast::Expr::Qualified(first, second) => match self.column_type_named(first.as_str()) {
-                Some(column_type) => member_type(self.types, column_type, second.as_str()),
-                None if self.is_table_name(first.as_str()) => {
-                    self.column_type_named(second.as_str())
-                }
-                None => None,
-            },
-            // `column.member.field`, or `table.column.field`.
-            ast::Expr::DoublyQualified(first, second, third) => {
-                let column_type = match self.column_type_named(first.as_str()) {
-                    Some(column_type) => member_type(self.types, column_type, second.as_str()),
-                    None if self.is_table_name(first.as_str()) => {
-                        self.column_type_named(second.as_str())
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => match self.named(expr)? {
+                Named::Column(column, members) => {
+                    let mut type_def = self.column_type(column, depth)?;
+                    for member in members {
+                        type_def = member_type(self.types, type_def, member)?;
                     }
-                    None => None,
-                }?;
-                member_type(self.types, column_type, third.as_str())
-            }
+                    Some(type_def)
+                }
+                Named::Unknown => None,
+            },
             ast::Expr::FieldAccess { base, field, .. } => {
                 member_type(self.types, self.expr_type(base, depth)?, field.as_str())
             }
@@ -590,19 +577,65 @@ impl<'a> TableExprs<'a> {
         }
     }
 
-    /// The column that `expr` is: `column`, or `table.column`.
-    fn column_of(&self, expr: &ast::Expr) -> Option<&'a Column> {
-        match expr {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => self.column(name.as_str()),
-            ast::Expr::Qualified(first, second) => {
-                if self.column(first.as_str()).is_none() && self.is_table_name(first.as_str()) {
-                    self.column(second.as_str())
-                } else {
-                    None
-                }
+    /// What the name `expr` names, or None when `expr` is not a name with
+    /// one, two or three parts. The parts of such a name are read as the
+    /// engine reads them in an expression of a table: `column`,
+    /// `column.field`, `column.member.field`, `table.column`,
+    /// `table.column.field` and `database.table.column`. A name with more
+    /// parts does not parse. The name of the database is not checked: an
+    /// expression of a table names no other table.
+    fn named<'e>(&self, expr: &'e ast::Expr) -> Option<Named<'a, 'e>> {
+        let parts: Vec<&'e str> = match expr {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => vec![name.as_str()],
+            ast::Expr::Qualified(first, second) => vec![first.as_str(), second.as_str()],
+            ast::Expr::DoublyQualified(first, second, third) => {
+                vec![first.as_str(), second.as_str(), third.as_str()]
             }
-            _ => None,
+            _ => return None,
+        };
+        // The number of parts before the column: none, the table, or the
+        // database and the table.
+        let mut readings = (0..parts.len()).filter_map(|before| {
+            let is_this_table = match before {
+                0 => true,
+                1 => self.is_table_name(parts[0]),
+                _ => self.is_table_name(parts[1]),
+            };
+            let column = self.column(parts[before]).filter(|_| is_this_table)?;
+            Some(Named::Column(column, parts[before + 1..].to_vec()))
+        });
+        // `table.rowid` and `database.table.rowid`, where no column has the
+        // name: the rowid is an integer.
+        let is_rowid = parts.len() > 1
+            && self.is_table_name(parts[parts.len() - 2])
+            && crate::translate::planner::ROWID_STRS.iter().any(|name| {
+                crate::schema::ident::same(self.types.ident_rules(), name, parts[parts.len() - 1])
+            });
+        Some(match (readings.next(), readings.next()) {
+            (Some(reading), None) => reading,
+            // A name without a part before it that is no column is another
+            // thing than a column: a text in double quotes, or `rowid`.
+            (None, _) if parts.len() == 1 || is_rowid => return None,
+            // No reading, or more than one: a column that has the name of
+            // its table.
+            _ => Named::Unknown,
+        })
+    }
+
+    /// The column that `expr` is: `column`, `table.column` or
+    /// `database.table.column`.
+    fn column_of(&self, expr: &ast::Expr) -> Option<&'a Column> {
+        match self.named(expr)? {
+            Named::Column(column, members) if members.is_empty() => Some(column),
+            Named::Column(..) | Named::Unknown => None,
         }
+    }
+
+    /// Whether `expr` is a name with more than one part that
+    /// [TableExprs::named] cannot read. The checks give the safe answer for
+    /// such a name.
+    fn is_unknown_name(&self, expr: &ast::Expr) -> bool {
+        matches!(self.named(expr), Some(Named::Unknown))
     }
 
     /// Whether `expr` uses a whole value of a type for which `holds` is true
@@ -680,6 +713,14 @@ impl<'a> TableExprs<'a> {
                                 uses.insert(&*args[0] as *const ast::Expr, own_use);
                             }
                         }
+                        // hex() of a value is NULL when the value is, and
+                        // only then. A test of it for NULL tests the value.
+                        if is_function(name, "hex")
+                            && args.len() == 1
+                            && own_use == Some(Use::NullTest)
+                        {
+                            uses.insert(&*args[0] as *const ast::Expr, Use::NullTest);
+                        }
                     }
                 }
             }
@@ -702,6 +743,9 @@ impl<'a> TableExprs<'a> {
                     .composite_type(expr)
                     .is_some_and(|type_def| holds(type_def.stored_name()))
             {
+                is_used = true;
+            }
+            if self.is_unknown_name(expr) {
                 is_used = true;
             }
             if let Some(column) = self.column_of(expr) {
@@ -743,36 +787,43 @@ impl<'a> TableExprs<'a> {
             type_def.is_some_and(|type_def| type_def.registry_key() == type_key)
         };
         match expr {
-            ast::Expr::Qualified(first, second) => {
-                is_the_type(self.column_type_named(first.as_str())) && field.is(second.as_str())
-            }
-            ast::Expr::DoublyQualified(first, second, third) => {
-                match self.column_type_named(first.as_str()) {
-                    // `column.member.field`: the member is the field, or the
-                    // member has the type.
-                    Some(column_type) => {
-                        (is_the_type(Some(column_type)) && field.is(second.as_str()))
-                            || (is_the_type(member_type(self.types, column_type, second.as_str()))
-                                && field.is(third.as_str()))
-                    }
-                    None => {
-                        self.is_table_name(first.as_str())
-                            && is_the_type(self.column_type_named(second.as_str()))
-                            && field.is(third.as_str())
-                    }
+            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => match self.named(expr) {
+                // Each member of the path is a field of the type before it.
+                Some(Named::Column(column, members)) => {
+                    let mut type_def = self.column_type(column, 0);
+                    members.into_iter().any(|member| {
+                        let is_named = is_the_type(type_def) && field.is(member);
+                        type_def =
+                            type_def.and_then(|type_def| member_type(self.types, type_def, member));
+                        is_named
+                    })
                 }
-            }
+                Some(Named::Unknown) | None => field.is_named_in(expr),
+            },
             ast::Expr::FieldAccess {
                 base, field: name, ..
-            } => is_the_type(self.composite_type(base)) && field.is(name.as_str()),
+            } => {
+                field.is(name.as_str())
+                    && (is_the_type(self.composite_type(base)) || self.is_unknown_name(base))
+            }
             _ => function_call(expr).is_some_and(|(name, args)| {
                 (is_function(name, "struct_extract") || is_function(name, "struct_set"))
                     && args.len() >= 2
                     && string_literal(&args[1]).is_some_and(|literal| field.is(&literal))
-                    && is_the_type(self.composite_type(&args[0]))
+                    && (is_the_type(self.composite_type(&args[0]))
+                        || self.is_unknown_name(&args[0]))
             }),
         }
     }
+}
+
+/// What a name in an expression of a table names (see [TableExprs::named]).
+enum Named<'a, 'e> {
+    /// A column of the table, and the fields or variants that the name takes
+    /// out of its value, from the outside in.
+    Column(&'a Column, Vec<&'e str>),
+    /// The parts of the name have no reading, or more than one.
+    Unknown,
 }
 
 /// The names that an expression can have for one field of a struct type.
@@ -908,12 +959,23 @@ fn find_value_at_position(resolver: &Resolver, to_drop: &FieldToDrop) -> Result<
     };
     find_in_any_database(resolver, |schema| {
         // The table that a statement in the body of a trigger writes: one
-        // of the database of the trigger, or one of the main database.
+        // of the database of the trigger, or the one that the name finds in
+        // the databases of the connection, in the order in which a statement
+        // looks for a table without the name of its database. A TEMP trigger
+        // writes a table of the main or of an attached database so.
         let table_named = |name: &str| -> Option<Arc<Table>> {
-            [schema, types].into_iter().find_map(|schema| {
+            let table_of = |schema: &Schema, name: &str| {
                 schema
                     .namespace_ids()
                     .find_map(|namespace| schema.get_table(namespace, name))
+            };
+            table_of(schema, name).or_else(|| {
+                let found = resolver
+                    .resolve_unqualified_existing(name, |schema, namespace, name| {
+                        schema.get_table(namespace, name).is_some()
+                    })
+                    .ok()?;
+                resolver.with_schema(found.database_id, |schema| schema.get_table(found.id, name))
             })
         };
         for namespace in schema.namespace_ids() {
@@ -1001,9 +1063,10 @@ fn written_values(set: &ast::Set) -> Vec<(&str, &ast::Expr)> {
     }
 }
 
-/// The columns and the values of an INSERT that has one row of `VALUES`. An
-/// INSERT without a list of columns writes the columns of the table in their
-/// order, without the hidden and the generated ones.
+/// The columns and the values of an INSERT that has one row of `VALUES`, as
+/// the INSERT maps them: without a list of columns it writes the columns of
+/// the table in their order, without the hidden and the generated ones, and
+/// a name in the list can be a name of the rowid, which is no column.
 fn inserted_values<'a>(
     table: &'a Table,
     col_names: &[ast::Name],
@@ -1015,38 +1078,25 @@ fn inserted_values<'a>(
     let ([row], true) = (rows.as_slice(), select.body.compounds.is_empty()) else {
         return Vec::new();
     };
-    let columns: Vec<&Column> = if col_names.is_empty() {
-        table
-            .columns()
-            .iter()
-            .filter(|column| !column.hidden() && !column.is_generated())
-            .collect()
-    } else {
-        col_names
-            .iter()
-            .filter_map(|name| {
-                table
-                    .columns()
-                    .iter()
-                    .find(|column| column.name.eq_ignore_ascii_case(name.as_str()))
-            })
-            .collect()
-    };
-    if columns.len() != row.len() {
+    // A list that the INSERT refuses writes nothing.
+    let Ok(targets) =
+        crate::translate::insert::bind_insert_columns(table, col_names.to_vec(), row.len())
+    else {
         return Vec::new();
-    }
-    columns
-        .into_iter()
+    };
+    targets
+        .iter()
         .zip(row)
-        .map(|(column, value)| (column, &**value))
+        .filter_map(|(target, value)| Some((target.column(table)?, &**value)))
         .collect()
 }
 
 /// Describes the first key, in any database, that compares whole values of
 /// the struct type `type_key`, or of a type that holds a value of it: a
-/// PRIMARY KEY or UNIQUE column, a column of an index, an index key that is
-/// an expression which gives or uses such a value, and the WHERE clause of a
-/// partial index which uses one.
+/// PRIMARY KEY or UNIQUE column, a column of a foreign key on either side of
+/// it, a column of an index, an index key that is an expression which gives
+/// or uses such a value, and the WHERE clause of a partial index which uses
+/// one.
 ///
 /// The engine compares two values of a struct or union type by their bytes.
 /// A key that takes a field out of the value (`struct_extract(c, 'f')`) is
@@ -1110,6 +1160,60 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                         index.name.as_str(),
                         table.legacy_name()
                     )));
+                }
+            }
+        }
+        // The foreign keys come after the keys of each table, so that the
+        // error names the PRIMARY KEY of a parent table where it has one.
+        for namespace in schema.namespace_ids() {
+            for table in schema.tables(namespace) {
+                let exprs = TableExprs {
+                    types,
+                    table: table.as_ref(),
+                };
+                // A foreign key compares the whole value of each of its
+                // columns with the key of the other table, which need not
+                // be a PRIMARY KEY or UNIQUE column of a type that holds
+                // the struct: the parent key of a struct column can be a
+                // BLOB.
+                let btree = table.btree();
+                let foreign_keys = btree.iter().flat_map(|btree| btree.foreign_keys.iter());
+                for foreign_key in foreign_keys {
+                    for name in &foreign_key.child_columns {
+                        let Some(column) = exprs.column(name) else {
+                            continue;
+                        };
+                        if exprs.key_column_holds(column, &holds)? {
+                            return Ok(Some(format!(
+                                "foreign key column {} of table {}",
+                                column.name.as_str(),
+                                table.legacy_name()
+                            )));
+                        }
+                    }
+                    let Some(parent) = schema.get_table(
+                        foreign_key.parent_namespace,
+                        foreign_key.parent_table.as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let parent_exprs = TableExprs {
+                        types,
+                        table: parent.as_ref(),
+                    };
+                    for name in &foreign_key.parent_columns {
+                        let Some(column) = parent_exprs.column(name) else {
+                            continue;
+                        };
+                        if parent_exprs.key_column_holds(column, &holds)? {
+                            return Ok(Some(format!(
+                                "column {} of table {}, which a foreign key of table {} references,",
+                                column.name.as_str(),
+                                parent.legacy_name(),
+                                table.legacy_name()
+                            )));
+                        }
+                    }
                 }
             }
         }

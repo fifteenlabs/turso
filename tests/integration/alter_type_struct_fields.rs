@@ -1769,7 +1769,10 @@ fn a_key_that_names_a_generated_column_refuses_add_and_drop() {
                 "index c on table k",
             ),
             (
-                &[BYTES, "CREATE INDEX c ON k(id) WHERE k.g IS NOT NULL"],
+                &[
+                    BYTES,
+                    "CREATE INDEX c ON k(id) WHERE nullif(k.g, '') IS NOT NULL",
+                ],
                 "index c on table k",
             ),
             (
@@ -1805,6 +1808,36 @@ fn a_key_that_names_a_generated_column_refuses_add_and_drop() {
                 "CREATE INDEX c ON k(struct_extract(g, 'x'))",
                 "CREATE INDEX d ON k(id) WHERE g IS NOT NULL",
             ],
+            // hex() of a value is NULL when the value is, so a test of it
+            // for NULL does not see the bytes.
+            &[
+                "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, g TEXT AS (hex(p)), \
+                 h INT AS (g IS NULL)) STRICT",
+                "CREATE INDEX c ON k(h)",
+                "CREATE INDEX d ON k(id) WHERE hex(p) IS NOT NULL",
+                "CREATE INDEX e ON k(id) WHERE k.g IS NOT NULL",
+            ],
+        ],
+    );
+    // struct_set() gives the whole value when its result is used whole.
+    assert_refused_for_key(
+        POINT_ONLY,
+        &[
+            (
+                &[
+                    "CREATE TABLE k(id INTEGER PRIMARY KEY, p point) STRICT",
+                    "CREATE INDEX c ON k(hex(struct_set(p, 'x', 0)))",
+                ],
+                "index c on table k",
+            ),
+            (
+                &[
+                    "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, \
+                     g point AS (struct_set(p, 'x', 0))) STRICT",
+                    "CREATE INDEX c ON k(hex(g))",
+                ],
+                "index c on table k",
+            ),
         ],
     );
 }
@@ -2301,5 +2334,452 @@ fn a_key_that_is_made_after_a_change_needs_the_rows_written_again() {
         &conn,
         "CREATE UNIQUE INDEX one ON k(hex(p))",
         "UNIQUE constraint failed",
+    );
+}
+
+/// A name of a column can have its table and its database before it. Such a
+/// name is the column for the key check, in a key, in the WHERE of a partial
+/// index and through a generated column.
+#[test]
+fn a_column_named_with_its_database_is_a_key() {
+    const TABLE: &str = "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, q point, n INT) STRICT";
+    assert_refused_for_key(
+        POINT_ONLY,
+        &[
+            (
+                &[TABLE, "CREATE INDEX c ON k(n) WHERE main.k.p = main.k.q"],
+                "index c on table k",
+            ),
+            (
+                &[
+                    TABLE,
+                    "CREATE UNIQUE INDEX c ON k(n) WHERE main.k.p = struct_pack(1, 'a')",
+                ],
+                "index c on table k",
+            ),
+            (
+                &[
+                    TABLE,
+                    "CREATE INDEX c ON k(n) WHERE hex(\"main\".\"K\".\"P\") > 'a'",
+                ],
+                "index c on table k",
+            ),
+            (
+                &[
+                    "CREATE TABLE k(id INTEGER PRIMARY KEY, arr point[], n INT) STRICT",
+                    "CREATE INDEX c ON k(n) WHERE main.k.arr = main.k.arr",
+                ],
+                "index c on table k",
+            ),
+            (
+                &[
+                    "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, \
+                     g TEXT AS (hex(p)), n INT) STRICT",
+                    "CREATE INDEX c ON k(n) WHERE main.k.g > 'a'",
+                ],
+                "index c on table k",
+            ),
+            // A column that has the name of its table: `k.k` is the column
+            // `k` of the table, or the field `k` of the column. Such a name
+            // counts as a use of the whole value.
+            (
+                &[
+                    "CREATE TABLE k(k point, n INT) STRICT",
+                    "CREATE INDEX c ON k(n) WHERE hex(k.k) > 'a'",
+                ],
+                "index c on table k",
+            ),
+        ],
+    );
+    // A field of such a name is a field, and the rowid is an integer.
+    assert_allowed_for_key(
+        POINT_ONLY,
+        &[
+            &[
+                TABLE,
+                "CREATE INDEX c ON k(n) WHERE struct_extract(main.k.p, 'x') > 0",
+            ],
+            &[TABLE, "CREATE INDEX c ON k(n) WHERE main.k.p IS NOT NULL"],
+            &[
+                "CREATE TABLE k(p point, n INT) STRICT",
+                "CREATE INDEX c ON k(n) WHERE k.rowid > 0 AND main.k._rowid_ > 0 AND \"k\".\"OID\" > 0",
+            ],
+        ],
+    );
+}
+
+/// A stored expression that names the field through a name with the table
+/// and the database of the column depends on the field. When the change
+/// were accepted, the table would take no write.
+#[test]
+fn a_field_of_a_column_named_with_its_database_has_dependents() {
+    let schemas: &[(&[&str], &str)] = &[
+        (
+            &[
+                "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, n INT) STRICT",
+                "CREATE INDEX c ON k(n) WHERE struct_extract(main.k.p, 'y') IS NOT NULL",
+            ],
+            "index c depends on it",
+        ),
+        (
+            &["CREATE TABLE k(id INTEGER PRIMARY KEY, p point, n INT, \
+                 CHECK (struct_extract(main.k.p, 'y') IS NOT NULL)) STRICT"],
+            "a CHECK constraint in table k depends on it",
+        ),
+        (
+            &["CREATE TABLE k(id INTEGER PRIMARY KEY, p point, n INT, \
+                 CHECK (STRUCT_EXTRACT((\"main\".\"K\".\"P\"), 'Y') IS NOT NULL)) STRICT"],
+            "a CHECK constraint in table k depends on it",
+        ),
+        (
+            &["CREATE TABLE k(id INTEGER PRIMARY KEY, p point, n INT, \
+                 CHECK (k.p.y IS NOT NULL)) STRICT"],
+            "a CHECK constraint in table k depends on it",
+        ),
+    ];
+    for (schema, owner) in schemas {
+        let conn = memory_conn();
+        run(&conn, POINT_ONLY);
+        run(&conn, schema);
+        for change in [
+            "ALTER TYPE point RENAME FIELD y TO yy",
+            "ALTER TYPE point DROP FIELD y",
+        ] {
+            let error = error_of(&conn, change);
+            assert!(error.contains(owner), "{schema:?}: {change}: {error}");
+        }
+        run(
+            &conn,
+            &[
+                "INSERT INTO k(id, p, n) VALUES (1, struct_pack(1, 'a'), 1)",
+                // The other field has no dependent.
+                "ALTER TYPE point RENAME FIELD x TO xx",
+                "INSERT INTO k(id, p, n) VALUES (2, struct_pack(2, 'b'), 2)",
+            ],
+        );
+        assert_eq!(rows(&conn, "SELECT count(*) FROM k"), ["2"]);
+    }
+}
+
+/// The same for a table of an attached database, which an expression names
+/// with the name of that database.
+#[test]
+fn a_column_named_with_an_attached_database_is_a_key_and_has_dependents() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main.db");
+    let attached = dir.path().join("attached.db");
+    let db = open_with(
+        main.to_str().unwrap(),
+        DatabaseOpts::new().with_attach(true),
+    );
+    let conn = connect(&db);
+    run(&conn, POINT_ONLY);
+    run(
+        &conn,
+        &[
+            &format!("ATTACH '{}' AS aux", attached.display()),
+            "CREATE TABLE aux.a(id INTEGER PRIMARY KEY, p point, n INT) STRICT",
+            "CREATE INDEX aux.a_whole ON a(n) WHERE aux.a.p = aux.a.p",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point ADD FIELD z INT",
+        "index a_whole on table a compares whole values",
+    );
+    run(
+        &conn,
+        &[
+            "DROP INDEX aux.a_whole",
+            "CREATE INDEX aux.a_y ON a(n) WHERE struct_extract(aux.a.p, 'y') IS NOT NULL",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point RENAME FIELD y TO yy",
+        "index a_y depends on it",
+    );
+    run(
+        &conn,
+        &[
+            "ALTER TYPE point ADD FIELD z INT",
+            "INSERT INTO aux.a VALUES (1, struct_pack(1, 'a', 2), 1)",
+        ],
+    );
+}
+
+/// A temporary trigger can write a table of each database. `DROP FIELD`
+/// finds the table as the trigger does: in the temporary database, then in
+/// the main database, then in the attached ones.
+#[test]
+fn a_temp_trigger_that_writes_a_table_of_an_attached_database_is_checked() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main.db");
+    let attached = dir.path().join("attached.db");
+    let db = open_with(
+        main.to_str().unwrap(),
+        DatabaseOpts::new().with_attach(true),
+    );
+    let conn = connect(&db);
+    run(&conn, POINT_ONLY);
+    run(
+        &conn,
+        &[
+            &format!("ATTACH '{}' AS aux", attached.display()),
+            "CREATE TABLE src(id INTEGER PRIMARY KEY, n INT) STRICT",
+            "CREATE TABLE aux.a(id INTEGER PRIMARY KEY, p point) STRICT",
+            "CREATE TEMP TRIGGER tr AFTER INSERT ON src BEGIN \
+             INSERT INTO a(p) VALUES (struct_pack(1, 'a')); END",
+            "INSERT INTO src VALUES (1, 1)",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point DROP FIELD y",
+        "trigger tr writes a struct_pack() that has a value at the position of the field",
+    );
+    run(&conn, &["INSERT INTO src VALUES (2, 2)"]);
+    assert_eq!(rows(&conn, "SELECT count(*) FROM aux.a"), ["2"]);
+    run(
+        &conn,
+        &[
+            "DROP TRIGGER tr",
+            "CREATE TEMP TRIGGER tr AFTER INSERT ON src BEGIN \
+             INSERT INTO a(p) VALUES (struct_pack(1, NULL)); END",
+            "ALTER TYPE point DROP FIELD y",
+            "INSERT INTO src VALUES (3, 3)",
+        ],
+    );
+    assert_eq!(rows(&conn, "SELECT count(*) FROM aux.a"), ["3"]);
+}
+
+/// The list of columns of an INSERT can name the rowid, which is no column
+/// of the table. The values after it still belong to their columns.
+#[test]
+fn drop_field_checks_a_trigger_insert_that_names_the_rowid() {
+    const TABLES: &[&str] = &[
+        "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
+        "CREATE TABLE src(id INTEGER PRIMARY KEY, n INT) STRICT",
+        "CREATE TABLE alias(id INTEGER PRIMARY KEY, p point) STRICT",
+        "CREATE TABLE plain(k TEXT, p point) STRICT",
+    ];
+    for insert in [
+        "INSERT INTO plain(_rowid_, p) VALUES (new.id, struct_pack(1, 'a'))",
+        "INSERT INTO plain(p, rowid) VALUES (struct_pack(1, 'a'), new.id)",
+        "INSERT INTO plain(OID, k, p) VALUES (new.id, 'k', struct_pack(1, 'a'))",
+        "INSERT INTO alias(oid, p) VALUES (new.id, struct_pack(1, 'a'))",
+        "INSERT INTO alias(\"rowid\", p) VALUES (new.id, struct_pack(1, 'a'))",
+    ] {
+        let conn = memory_conn();
+        run(&conn, TABLES);
+        run(
+            &conn,
+            &[
+                &format!("CREATE TRIGGER tr AFTER INSERT ON src BEGIN {insert}; END"),
+                "INSERT INTO src VALUES (1, 1)",
+            ],
+        );
+        let error = error_of(&conn, "ALTER TYPE point DROP FIELD y");
+        assert!(
+            error.contains("trigger tr writes a struct_pack()"),
+            "{insert}: {error}"
+        );
+        // The trigger still runs.
+        run(&conn, &["INSERT INTO src VALUES (2, 2)"]);
+        // The value at the other position is not at the position of y.
+        run(&conn, &["ALTER TYPE point ADD FIELD z INT"]);
+    }
+    // A value that is NULL at the position refuses nothing.
+    let conn = memory_conn();
+    run(&conn, TABLES);
+    run(
+        &conn,
+        &[
+            "CREATE TRIGGER tr AFTER INSERT ON src BEGIN \
+             INSERT INTO plain(_rowid_, p) VALUES (new.id, struct_pack(1, NULL)); END",
+            "ALTER TYPE point DROP FIELD y",
+            "INSERT INTO src VALUES (1, 1)",
+        ],
+    );
+    assert_eq!(rows(&conn, "SELECT rowid, hex(p) FROM plain"), ["1|030900"]);
+}
+
+/// A foreign key compares the whole value of each of its columns with the
+/// key of the other table. The parent key of a struct column can be a BLOB,
+/// which no other check sees: after `ADD FIELD`, the child row that is
+/// written again would not find its parent row.
+#[test]
+fn a_foreign_key_column_is_a_key_that_compares_whole_values() {
+    assert_refused_for_key(
+        &[
+            "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
+            "CREATE TYPE line AS STRUCT(a point, n INT)",
+            "CREATE TYPE shape AS UNION(pt point, n INT)",
+            "CREATE DOMAIN place AS point",
+        ],
+        &[
+            (
+                &[
+                    "CREATE TABLE parent(id BLOB PRIMARY KEY) STRICT",
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, \
+                     p point REFERENCES parent(id) ON DELETE CASCADE) STRICT",
+                ],
+                "foreign key column p of table child",
+            ),
+            (
+                &[
+                    "CREATE TABLE parent(a INT, id BLOB, PRIMARY KEY (a, id)) STRICT",
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, a INT, p line, \
+                     FOREIGN KEY (a, p) REFERENCES parent(a, id)) STRICT",
+                ],
+                "foreign key column p of table child",
+            ),
+            (
+                &[
+                    "CREATE TABLE parent(id BLOB PRIMARY KEY) STRICT",
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, p shape REFERENCES parent) STRICT",
+                ],
+                "foreign key column p of table child",
+            ),
+            (
+                &[
+                    "CREATE TABLE parent(id BLOB PRIMARY KEY) STRICT",
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, p place REFERENCES parent) STRICT",
+                ],
+                "foreign key column p of table child",
+            ),
+            // The parent column is no PRIMARY KEY and not UNIQUE.
+            (
+                &[
+                    "CREATE TABLE parent(id INTEGER PRIMARY KEY, q point) STRICT",
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, p BLOB REFERENCES parent(q)) STRICT",
+                ],
+                "column q of table parent, which a foreign key of table child references,",
+            ),
+            // The table references itself.
+            (
+                &["CREATE TABLE child(k BLOB PRIMARY KEY, p point REFERENCES child(k)) STRICT"],
+                "foreign key column p of table child",
+            ),
+        ],
+    );
+    // A foreign key on other columns of the table refuses nothing.
+    assert_allowed_for_key(
+        POINT_ONLY,
+        &[&[
+            "CREATE TABLE parent(id BLOB PRIMARY KEY) STRICT",
+            "CREATE TABLE child(k INTEGER PRIMARY KEY, p point, \
+             b BLOB REFERENCES parent(id)) STRICT",
+        ]],
+    );
+}
+
+/// What the check prevents: with the field added, the row that the README
+/// tells to write again has no parent row.
+#[test]
+fn a_struct_child_key_of_a_blob_parent_key_takes_no_field() {
+    let conn = memory_conn();
+    run(
+        &conn,
+        &[
+            "PRAGMA foreign_keys = ON",
+            "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
+            "CREATE TABLE parent(id BLOB PRIMARY KEY) STRICT",
+            "CREATE TABLE child(k INTEGER PRIMARY KEY, \
+             p point REFERENCES parent(id) ON DELETE CASCADE) STRICT",
+            "INSERT INTO parent VALUES (struct_pack(1, 'a'))",
+            "INSERT INTO child VALUES (1, struct_pack(1, 'a'))",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point ADD FIELD z INT",
+        "foreign key column p of table child compares whole values",
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE point DROP FIELD y",
+        "foreign key column p of table child compares whole values",
+    );
+    // The value of the child row is still the key of its parent row.
+    run(&conn, &["UPDATE child SET p = struct_pack(p.x, p.y)"]);
+    assert_eq!(rows(&conn, "PRAGMA foreign_key_check"), [] as [&str; 0]);
+    run(&conn, &["DELETE FROM parent"]);
+    assert_eq!(rows(&conn, "SELECT count(*) FROM child"), ["0"]);
+}
+
+/// A statement with `IF EXISTS` or `IF NOT EXISTS` that found nothing to do
+/// when it was compiled still starts a transaction when it runs. So it is
+/// compiled again when another process changed the type in between, and
+/// then does its work, also in a transaction that has not read yet.
+#[test]
+fn a_prepared_statement_that_had_nothing_to_do_sees_a_change_of_another_process() {
+    let (_dir, path) = temp_db("prepared_noop.db");
+    let path = path.as_str();
+    let db = open_with(path, multiprocess_opts());
+    let conn = connect(&db);
+    run(&conn, POINT);
+
+    let mut add = conn
+        .prepare("ALTER TYPE point ADD FIELD IF NOT EXISTS y TEXT")
+        .unwrap();
+    let mut drop = conn
+        .prepare("ALTER TYPE point DROP FIELD IF EXISTS z")
+        .unwrap();
+    run_in_another_process(
+        path,
+        "ALTER TYPE point DROP FIELD y;ALTER TYPE point ADD FIELD z INT",
+    );
+    run(&conn, &["BEGIN"]);
+    collect(&mut add).unwrap();
+    run(&conn, &["COMMIT"]);
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, z INT, y TEXT)"]
+    );
+    collect(&mut drop).unwrap();
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, DROPPED, y TEXT)"]
+    );
+}
+
+/// The same with a second connection of this process.
+#[test]
+fn a_prepared_statement_that_had_nothing_to_do_sees_a_later_change() {
+    let (_dir, path) = temp_db("prepared_noop.db");
+    let db = open(&path);
+    let conn = connect(&db);
+    let other = connect(&db);
+    run(&conn, POINT);
+
+    let mut add = conn
+        .prepare("ALTER TYPE point ADD FIELD IF NOT EXISTS y TEXT")
+        .unwrap();
+    let mut drop = conn
+        .prepare("ALTER TYPE point DROP FIELD IF EXISTS z")
+        .unwrap();
+    run(
+        &other,
+        &[
+            "ALTER TYPE point DROP FIELD y",
+            "ALTER TYPE point ADD FIELD z INT",
+        ],
+    );
+    assert_eq!(
+        rows(&other, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, z INT)"]
+    );
+    run(&conn, &["BEGIN"]);
+    collect(&mut add).unwrap();
+    run(&conn, &["COMMIT"]);
+    assert_eq!(
+        rows(&other, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, z INT, y TEXT)"]
+    );
+    collect(&mut drop).unwrap();
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT (x INT, DROPPED, DROPPED, y TEXT)"]
     );
 }
