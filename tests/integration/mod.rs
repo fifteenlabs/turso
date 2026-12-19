@@ -22,6 +22,7 @@ mod database_open;
 mod dialect;
 mod expr_depth_stack_overflow;
 mod external_apis;
+mod foreign_key_struct_union;
 mod functions;
 mod fuzz_transaction;
 mod incremental_view;
