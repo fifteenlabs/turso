@@ -3372,13 +3372,13 @@ pub(super) fn op_struct_set_field(
         insn
     );
 
-    let changed = match state.registers[*src_reg].get_value() {
-        Value::Null => None,
-        Value::Blob(record) => Some(super::struct_value::set_field(
-            record,
-            *field_index,
-            state.registers[*value_reg].get_value(),
-        )?),
+    match state.registers[*src_reg].get_value() {
+        Value::Null => state.registers.set_null(*dest),
+        Value::Blob(record) => {
+            let value = state.registers[*value_reg].get_value();
+            let changed = super::struct_value::set_field(record, *field_index, value)?;
+            state.registers.set_value(*dest, Value::Blob(changed));
+        }
         other => {
             return Err(LimboError::SqlError(format!(
                 "struct_set() needs a value of a struct type, not {}",
@@ -3386,14 +3386,6 @@ pub(super) fn op_struct_set_field(
             ))
             .into());
         }
-    };
-    match changed {
-        Some(record) => {
-            let mut blob = <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(record.len());
-            blob.extend_from_slice(&record);
-            state.registers.set_value(*dest, Value::Blob(blob));
-        }
-        None => state.registers.set_null(*dest),
     }
 
     state.pc += 1;

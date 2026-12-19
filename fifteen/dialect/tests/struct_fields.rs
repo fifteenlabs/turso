@@ -4,16 +4,10 @@
 
 mod common;
 
-use common::{error, old_database, open, open_for_processes, rows, rows_of};
+use common::{batch, error, old_database, open, open_for_processes, rows, rows_of};
 use std::time::Instant;
 use tempfile::TempDir;
-use turso::{Builder, Connection};
-
-async fn batch(conn: &Connection, sql: &str) {
-    conn.execute_batch(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
+use turso::Builder;
 
 /// A database of the old base gets, loses and renames fields: of a struct
 /// type of a column, and of a struct type that is a variant of a union. The

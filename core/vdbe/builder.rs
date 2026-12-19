@@ -1054,8 +1054,8 @@ impl ProgramBuilder {
     }
 
     /// Runs `f`, which translates the value that a statement writes to
-    /// `column`. Like [Self::with_target_union_type] for the type of the
-    /// column. The first expression that `f` translates is also checked as a
+    /// `column`. `union_value()` resolves its tags against the type of the
+    /// column, as in [Self::with_target_union_type]. The first expression that `f` translates is also checked as a
     /// value of that type, when the type is a struct or union type (see
     /// `translate::expr::struct_value_check`). An array column has no such
     /// check: its value is an array, not one value of the type.
@@ -1065,13 +1065,21 @@ impl ProgramBuilder {
         column: &crate::schema::Column,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let value_type = (!column.is_array())
-            .then(|| crate::translate::schema::composite_type_named(schema, &column.ty_str))
-            .flatten()
+        // One lookup gives both types. A column without a declared type has
+        // neither.
+        let declared = (!column.ty_str.is_empty())
+            .then(|| schema.get_type_def_unchecked(&column.ty_str))
+            .flatten();
+        let union_type = declared.filter(|td| td.is_union()).cloned();
+        let value_type = declared
+            .filter(|_| !column.is_array())
+            .and_then(|td| crate::translate::schema::composite_type_of(schema, td))
             .cloned();
-        let earlier = std::mem::replace(&mut self.value_target_type, value_type);
-        let result = self.with_target_union_type(schema, &column.ty_str, f);
-        self.value_target_type = earlier;
+        let earlier_union = std::mem::replace(&mut self.target_union_type, union_type);
+        let earlier_value = std::mem::replace(&mut self.value_target_type, value_type);
+        let result = f(self);
+        self.target_union_type = earlier_union;
+        self.value_target_type = earlier_value;
         result
     }
 

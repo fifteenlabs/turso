@@ -40,7 +40,7 @@ use crate::{LimboError, Numeric, Result, Value};
 #[macro_use]
 mod metadata;
 mod struct_value_check;
-pub(crate) use struct_value_check::{is_refused_after_drop, FieldToDrop};
+pub(crate) use struct_value_check::{is_null_literal, is_refused_after_drop, FieldToDrop};
 
 mod affinity;
 mod arrays;
@@ -107,6 +107,7 @@ pub(crate) use affinity::{
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(super) use binding::bind_names_and_subqueries;
+pub(crate) use binding::extract_string_literal;
 pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};

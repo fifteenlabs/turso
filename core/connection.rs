@@ -1245,6 +1245,9 @@ impl Connection {
             LimboError::UndefinedObject { .. } => "no such type: ",
             _ => return Ok(false),
         };
+        if self.get_tx_state() != TransactionState::None {
+            return Ok(false);
+        }
         // Another process can also have added a variant to a union type
         // (ALTER TYPE ... ADD VARIANT), or made the type that a new variant
         // has. A statement that names the variant or the type fails to
@@ -1266,9 +1269,6 @@ impl Connection {
             "struct_pack() has ",
         ];
         if !STALE_SCHEMA_ERRORS.iter().any(|text| msg.contains(text)) {
-            return Ok(false);
-        }
-        if self.get_tx_state() != TransactionState::None {
             return Ok(false);
         }
         if self.db.shared_wal_coordination()?.is_none() {

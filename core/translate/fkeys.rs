@@ -2122,10 +2122,12 @@ fn check_cascade_of_composite_key(
 
     let parent_column = &fk_ref.parent_table.columns()[column.parent.pos];
     let child_column = &fk_ref.child_table.columns()[column.child_pos];
-    let (Some(parent_type), Some(child_type)) = (
-        composite_type_named(schema, &parent_column.ty_str),
-        composite_type_named(schema, &child_column.ty_str),
-    ) else {
+    // Most parent keys have no such type, and the child is then not looked
+    // up.
+    let Some(parent_type) = composite_type_named(schema, &parent_column.ty_str) else {
+        return Ok(());
+    };
+    let Some(child_type) = composite_type_named(schema, &child_column.ty_str) else {
         return Ok(());
     };
 
@@ -2175,10 +2177,6 @@ fn action_parameter_type(
     // ENCODE and no COERCE, and its values compare as the blobs that it
     // stores. So a parameter without a type compares the stored key value
     // with the child key and assigns it to the child key as it is.
-    //
-    // For a UNION, a parameter of the type would do the same: only the type
-    // inference reads the type of a parameter, and a union has no ENCODE,
-    // DECODE or operator for it to choose. No test tells the two apart.
     let reads_stored_values_unchanged = schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .is_some_and(|resolved| resolved.reads_stored_values_unchanged());

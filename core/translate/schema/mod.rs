@@ -1,5 +1,7 @@
 mod alter_struct;
-pub(crate) use alter_struct::composite_type_named;
+pub(crate) use alter_struct::{
+    composite_type_named, composite_type_of, member_type, member_type_name,
+};
 mod sqlite_schema_alter_rows;
 mod sqlite_schema_rows;
 
@@ -3747,8 +3749,10 @@ pub fn translate_alter_type(
             program,
         );
     }
-    if alter_struct::is_field_change(body) {
-        return alter_struct::translate(&row_name, type_def, body, resolver, connection, program);
+    if let Some(translated) =
+        alter_struct::translate(&row_name, type_def, body, resolver, connection, program)
+    {
+        return translated;
     }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
         bail_parse_error!("type {shown} is not an enum");
@@ -3839,15 +3843,7 @@ fn translate_add_union_variant(
 ) -> Result<()> {
     let shown = display_name_of_key(row_name);
     let Some(union_def) = type_def.union_def() else {
-        let kind = if type_def.is_domain {
-            "a domain"
-        } else if type_def.is_struct() {
-            "a struct"
-        } else if type_def.enum_values().is_some() {
-            "an enum"
-        } else {
-            "a type that is not a union"
-        };
+        let kind = kind_of(type_def).unwrap_or("a type that is not a union");
         bail_parse_error!("cannot add a variant to type {shown}: it is {kind}, not a union");
     };
     let variant_name = variant.name.as_str();
@@ -3896,7 +3892,6 @@ fn union_sql_with_variant(
     variant: &ast::TypeField,
     resolver: &Resolver,
 ) -> Result<String> {
-    use crate::util::quote_identifier as quote_ident;
     let dialect = resolver.catalog.dialect.as_ref();
     let Some(ast::Cmd::Stmt(
         mut stmt @ ast::Stmt::CreateType {
@@ -3918,21 +3913,14 @@ fn union_sql_with_variant(
     // makes such variants. A variant cannot be renamed or dropped, so this
     // statement does not make one more.
     let variant_name = variant.name.as_str();
-    let name = ast::Name::exact_str(variant_name);
-    if name.to_string() != variant_name {
+    let Some(name) = plain_member_name(&variant.name) else {
         bail_parse_error!(
             "cannot add variant \"{variant_name}\" to type {}: the name is a keyword or needs \
              quotes, and the variant would have the quotes in its name",
             type_def.display_name()
         );
-    }
-    // The type is written as `build_create_type_sql` writes one: a name that
-    // the statement has in quotes must not get a second pair.
-    let field_type = ast::Type {
-        name: quote_ident(&column_declared_type(&variant.field_type.name)),
-        size: None,
-        array_dimensions: 0,
     };
+    let field_type = stored_member_type(&variant.field_type);
     if let ast::Stmt::CreateType {
         body: ast::CreateTypeBody::Union(fields),
         ..
@@ -3941,6 +3929,42 @@ fn union_sql_with_variant(
         fields.push(ast::TypeField { name, field_type });
     }
     Ok(stmt.to_string())
+}
+
+/// `name` as a new variant or a new field has it in the stored statement.
+/// `None` when the name is one that is stored with quotes: the schema names
+/// a variant or a field as its name is written in the stored statement (see
+/// `TypeDef::from_create_type`), so it would have the quotes in its name.
+fn plain_member_name(name: &ast::Name) -> Option<ast::Name> {
+    let plain = ast::Name::exact_str(name.as_str());
+    (!name.as_str().is_empty() && plain.to_string() == name.as_str()).then_some(plain)
+}
+
+/// The type of a variant or a field as the stored statement has it. It is
+/// written as `build_create_type_sql` writes one: a name that the statement
+/// has in quotes must not get a second pair.
+fn stored_member_type(written: &ast::Type) -> ast::Type {
+    ast::Type {
+        name: crate::util::quote_identifier(&column_declared_type(&written.name)),
+        size: None,
+        array_dimensions: 0,
+    }
+}
+
+/// What kind of type `type_def` is, for a message. `None` for a type that
+/// has a base and conversions only.
+fn kind_of(type_def: &TypeDef) -> Option<&'static str> {
+    if type_def.is_domain {
+        Some("a domain")
+    } else if type_def.is_struct() {
+        Some("a struct")
+    } else if type_def.is_union() {
+        Some("a union")
+    } else if type_def.enum_values().is_some() {
+        Some("an enum")
+    } else {
+        None
+    }
 }
 
 /// Checks the type of a variant that `ALTER TYPE ... ADD VARIANT` adds to a
@@ -3957,6 +3981,28 @@ fn check_new_member_type(
 ) -> Result<()> {
     let member_name = new_member.name.as_str();
     let written = &new_member.field_type;
+    let schema = resolver.schema();
+    check_plain_member_type(member, member_name, shown, written, schema)?;
+    let written_name = column_declared_type(&written.name);
+    if type_holds_type(schema, &written_name, &type_registry_key(type_key)) {
+        bail_parse_error!(
+            "the type of {member} {member_name} cannot hold a value of type {shown} itself: {}",
+            written.name
+        );
+    }
+    Ok(())
+}
+
+/// Checks that `written`, the type of the variant or the field `member_name`
+/// of the type `shown`, is the name of a type and nothing more. Returns the
+/// type, or `None` for a type that every STRICT table has.
+fn check_plain_member_type<'a>(
+    member: &str,
+    member_name: &str,
+    shown: &str,
+    written: &ast::Type,
+    schema: &'a Schema,
+) -> Result<Option<&'a Arc<TypeDef>>> {
     // CREATE TYPE stores only the name of the type of a variant or a field.
     // A size or an array would be lost without an error.
     if written.size.is_some() {
@@ -3971,25 +4017,16 @@ fn check_new_member_type(
             written.name
         );
     }
-    let schema = resolver.schema();
     let written_name = column_declared_type(&written.name);
-    if schema
+    let type_def = schema
         .type_registry()
-        .get(&type_registry_key(&written_name))
-        .is_none()
-        && !crate::util::is_builtin_strict_type(&written_name)
-    {
+        .get(&type_registry_key(&written_name));
+    if type_def.is_none() && !crate::util::is_builtin_strict_type(&written_name) {
         bail_parse_error!(
             "unknown datatype for {member} {member_name} of type {shown}: \"{written_name}\""
         );
     }
-    if type_holds_type(schema, &written_name, &type_registry_key(type_key)) {
-        bail_parse_error!(
-            "the type of {member} {member_name} cannot hold a value of type {shown} itself: {}",
-            written.name
-        );
-    }
-    Ok(())
+    Ok(type_def)
 }
 
 /// Whether the type with the name `declared` is the type `registry_key`, or

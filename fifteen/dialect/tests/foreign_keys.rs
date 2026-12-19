@@ -4,14 +4,8 @@
 
 mod common;
 
-use common::{error, open, rows};
+use common::{batch, error, open, rows};
 use turso::Connection;
-
-async fn batch(conn: &Connection, sql: &str) {
-    conn.execute_batch(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
 
 async fn assert_consistent(conn: &Connection) {
     assert_eq!(rows(conn, "PRAGMA foreign_key_check").await, [""; 0]);

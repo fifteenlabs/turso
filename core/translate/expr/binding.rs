@@ -3603,7 +3603,7 @@ fn bind_qualified_name(
 
 /// Extract a string literal value from an expression that has already been
 /// validated as `Expr::Literal(Literal::String(_))` during bind-time checks.
-pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> {
+pub(crate) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> {
     match expr {
         ast::Expr::Literal(ast::Literal::String(s)) => Ok(dequote(s)),
         _ => crate::bail_parse_error!("expected a string literal argument"),
@@ -3725,17 +3725,10 @@ pub(super) fn resolve_struct_from_expr(
         } => {
             let base_td = resolve_struct_from_expr(base, referenced_tables, resolver)
                 .or_else(|| resolve_union_from_column(base, referenced_tables, resolver))?;
-            let member_type = base_td
-                .find_struct_field(field.as_str())
-                .map(|(_, field_def)| field_def.type_name.as_str())
-                .or_else(|| {
-                    base_td
-                        .find_union_variant(field.as_str())
-                        .map(|(_, variant)| variant.type_name.as_str())
-                })?;
-            resolver
-                .schema()
-                .get_type_def_unchecked(member_type)
+            // Only a struct itself: a domain over a struct is not seen
+            // through here, as for a column.
+            crate::translate::schema::member_type_name(&base_td, field.as_str())
+                .and_then(|member_type| resolver.schema().get_type_def_unchecked(member_type))
                 .filter(|td| td.is_struct())
                 .cloned()
         }

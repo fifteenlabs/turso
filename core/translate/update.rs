@@ -112,7 +112,7 @@ pub(super) fn plan_update(
 /// Each value keeps the box of its parsed expression, so that a value is not
 /// moved out of its box and boxed again. Most SET items assign one column, so
 /// the list keeps one value inline.
-pub(super) fn split_update_set_values(
+pub(crate) fn split_update_set_values(
     mut expr: Box<Expr>,
     target_count: usize,
 ) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {

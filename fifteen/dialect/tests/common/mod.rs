@@ -80,6 +80,13 @@ pub async fn rows_of(statement: &mut Statement) -> Vec<String> {
     out
 }
 
+/// Runs the statements of `sql`, each of which must succeed.
+pub async fn batch(conn: &Connection, sql: &str) {
+    conn.execute_batch(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
 pub async fn error(conn: &Connection, sql: &str) -> String {
     match conn.execute(sql, ()).await {
         Ok(_) => panic!("{sql}: expected an error"),

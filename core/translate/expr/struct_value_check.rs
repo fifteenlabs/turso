@@ -28,9 +28,8 @@
 use crate::schema::{Column, Schema, TypeDef};
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::schema::composite_type_named;
+use crate::translate::schema::{composite_type_named, member_type};
 use crate::translate::ProgramBuilder;
-use crate::util::dequote;
 use crate::{ast, bail_parse_error, Result};
 
 /// A field of a struct type that `ALTER TYPE ... DROP FIELD` is about to
@@ -102,7 +101,7 @@ pub(crate) fn is_refused_after_drop(
 }
 
 /// Whether `expr` is the literal NULL, also in parentheses.
-fn is_null_literal(expr: &ast::Expr) -> bool {
+pub(crate) fn is_null_literal(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Literal(ast::Literal::Null) => true,
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => is_null_literal(&exprs[0]),
@@ -151,11 +150,11 @@ fn check_value(expr: &ast::Expr, target: &Arc<TypeDef>, check: &Check) -> Result
                 check_struct_pack(args, target, check)?;
             } else if is("struct_set") && target.is_struct() && args.len() == 3 {
                 check_value(&args[0], target, check)?;
-                if let Some(member) = member_type(&args[1], target, check.schema) {
+                if let Some(member) = named_member_type(&args[1], target, check.schema) {
                     check_value(&args[2], member, check)?;
                 }
             } else if is("union_value") && target.is_union() && args.len() == 2 {
-                if let Some(member) = member_type(&args[0], target, check.schema) {
+                if let Some(member) = named_member_type(&args[0], target, check.schema) {
                     check_value(&args[1], member, check)?;
                 }
             }
@@ -197,31 +196,32 @@ fn check_struct_pack(args: &[Box<ast::Expr>], target: &Arc<TypeDef>, check: &Che
                     target.display_name()
                 );
             }
-        } else if let Some(member) = composite_type_named(check.schema, &field.type_name) {
-            check_value(arg, member, check)?;
+        } else if looks_into(arg) {
+            // Only such a value has a `struct_pack()` to check, so the type
+            // of the field is looked up for it alone.
+            if let Some(member) = composite_type_named(check.schema, &field.type_name) {
+                check_value(arg, member, check)?;
+            }
         }
     }
     Ok(())
 }
 
+/// Whether [check_value] looks into `expr`: each other expression is
+/// accepted as it is.
+fn looks_into(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Parenthesized(_) | ast::Expr::Case { .. } | ast::Expr::FunctionCall { .. }
+    )
+}
+
 /// The struct or union type of the field or the variant of `target` that
 /// the string literal `name` names.
-fn member_type<'a>(
+fn named_member_type<'a>(
     name: &ast::Expr,
     target: &TypeDef,
     schema: &'a Schema,
 ) -> Option<&'a Arc<TypeDef>> {
-    let ast::Expr::Literal(ast::Literal::String(name)) = name else {
-        return None;
-    };
-    let name = dequote(name);
-    let type_name = target
-        .find_struct_field(&name)
-        .map(|(_, field)| field.type_name.as_str())
-        .or_else(|| {
-            target
-                .find_union_variant(&name)
-                .map(|(_, variant)| variant.type_name.as_str())
-        })?;
-    composite_type_named(schema, type_name)
+    member_type(schema, target, &super::extract_string_literal(name).ok()?)
 }

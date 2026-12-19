@@ -1516,16 +1516,18 @@ impl<'a> Parser<'a> {
         if ends_the_field && !name.quoted() && name.as_str().eq_ignore_ascii_case("DROPPED") {
             return Ok(TypeField::dropped());
         }
-        let field_type = self.parse_type()?.ok_or_else(|| {
-            Error::ParseError("expected type after field name in STRUCT/UNION".to_owned())
-        })?;
-        Ok(TypeField { name, field_type })
+        self.parse_type_field_after(name, "expected type after field name in STRUCT/UNION")
     }
 
     /// Parses `name type`. `missing_type` is the error for a name alone.
     fn parse_type_field(&mut self, missing_type: &str) -> Result<TypeField> {
         // Parse field name (use parse_nm to handle keywords-as-identifiers)
         let name = self.parse_nm()?;
+        self.parse_type_field_after(name, missing_type)
+    }
+
+    /// Parses the type of the field `name`, after the name.
+    fn parse_type_field_after(&mut self, name: Name, missing_type: &str) -> Result<TypeField> {
         // Parse field type (recursive — allows nested STRUCT/UNION)
         let field_type = self
             .parse_type()?
@@ -4731,6 +4733,7 @@ impl<'a> Parser<'a> {
             if from_bytes_as_str(word.as_bytes()).eq_ignore_ascii_case("FIELD") {
                 Ok(action)
             } else {
+                // `mark` goes back only after an error. This one is not shown.
                 Err(Error::ParseError(String::new()))
             }
         });
@@ -4741,7 +4744,7 @@ impl<'a> Parser<'a> {
             TK_ADD => {
                 let if_not_exists = self.parse_if_not_exists()?;
                 let field = self.parse_type_field("expected type after field name in ADD FIELD")?;
-                self.refuse_more_than_a_name_and_a_type(&field)?;
+                self.refuse_more_than_a_name_and_a_type()?;
                 AlterTypeBody::AddField {
                     field,
                     if_not_exists,
@@ -4773,25 +4776,13 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Fails when `ADD FIELD name type` gives the new field a position or a
-    /// constraint. A stored value reads a field by its position, so a new
-    /// field can only come last, and a stored value that has no such field
-    /// reads NULL, so the field can have no DEFAULT and cannot be NOT NULL.
-    /// The parser of a type reads each word after the name as a word of the
-    /// type, so `INT FIRST` gets here as the name of a type.
-    fn refuse_more_than_a_name_and_a_type(&mut self, field: &TypeField) -> Result<()> {
-        let is_position = |word: &str| {
-            ["FIRST", "BEFORE", "AFTER"]
-                .iter()
-                .any(|position| word.eq_ignore_ascii_case(position))
-        };
-        if field.field_type.name.split_whitespace().any(is_position) {
-            return Err(Error::ParseError(
-                "ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE \
-                 and AFTER are not supported"
-                    .to_owned(),
-            ));
-        }
+    /// Fails when `ADD FIELD name type` gives the new field a constraint. A
+    /// stored value that has no such field reads NULL, so the field can have
+    /// no DEFAULT and cannot be NOT NULL. A position (`FIRST`, `BEFORE x`,
+    /// `AFTER x`) is not refused here: the parser of a type reads each word
+    /// after the name as a word of the type, so `INT FIRST` is the name of a
+    /// type, which the statement then does not find.
+    fn refuse_more_than_a_name_and_a_type(&mut self) -> Result<()> {
         let Some(next) = self.peek()?.map(|tok| tok.token_type) else {
             return Ok(());
         };
@@ -14045,6 +14036,29 @@ mod tests {
                     if_not_exists: false,
                 },
             ),
+            // A type can have the name of a position word, and each word
+            // after the name of the field is a word of the type. The
+            // statement refuses a position when it does not find the type.
+            (
+                "ALTER TYPE point ADD FIELD z first",
+                AlterTypeBody::AddField {
+                    field: TypeField {
+                        name: Name::from_string("z"),
+                        field_type: ty("first"),
+                    },
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TYPE point ADD FIELD z INT AFTER x",
+                AlterTypeBody::AddField {
+                    field: TypeField {
+                        name: Name::from_string("z"),
+                        field_type: ty("INT AFTER x"),
+                    },
+                    if_not_exists: false,
+                },
+            ),
             (
                 "ALTER TYPE point DROP FIELD y",
                 AlterTypeBody::DropField {
@@ -14105,18 +14119,6 @@ mod tests {
             ("ALTER TYPE point ADD FIELD z INT, w INT", "syntax error"),
             ("ALTER TYPE point ADD FIELD (z INT)", "syntax error"),
             ("ALTER TYPE point ADD FIELD IF EXISTS z INT", "syntax error"),
-            (
-                "ALTER TYPE point ADD FIELD z INT FIRST",
-                "FIRST, BEFORE and AFTER",
-            ),
-            (
-                "ALTER TYPE point ADD FIELD z INT AFTER x",
-                "FIRST, BEFORE and AFTER",
-            ),
-            (
-                "ALTER TYPE point ADD FIELD z DOUBLE PRECISION before x",
-                "FIRST, BEFORE and AFTER",
-            ),
             (
                 "ALTER TYPE point ADD FIELD z INT DEFAULT 1",
                 "cannot have a DEFAULT",

@@ -20,35 +20,32 @@
 //!   [find_field_dependent]).
 
 use super::{
-    check_new_member_type, emit_schema_cookie, emit_type_definition, find_in_any_database,
-    type_holds_type, TypeText,
+    check_new_member_type, check_plain_member_type, emit_schema_cookie, emit_type_definition,
+    find_in_any_database, kind_of, plain_member_name, stored_member_type, type_def_references,
+    TypeText,
 };
-use crate::schema::type_key::display_name_of_key;
-use crate::schema::{type_registry_key, Column, Schema, Table, TypeDef};
+use crate::schema::{type_registry_key, Column, Index, Schema, StructDef, Table, TypeDef};
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{FieldToDrop, WalkControl};
+use crate::translate::expr::{extract_string_literal, is_null_literal, FieldToDrop, WalkControl};
+use crate::translate::update::split_update_set_values;
 use crate::translate::ProgramBuilder;
+use crate::types::StrictType;
 use crate::util::{
-    column_declared_type, dequote, quote_identifier, walk_expr_with_subqueries,
-    walk_schema_expressions, SchemaExprOwner,
+    column_declared_type, dequote, walk_expr_with_subqueries, walk_schema_expressions,
+    SchemaExprOwner,
 };
 use crate::{ast, bail_parse_error, Connection, LimboError, Result, MAIN_DB_ID};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Whether `body` is a change of a field of a struct type.
-pub(super) fn is_field_change(body: &ast::AlterTypeBody) -> bool {
-    matches!(
-        body,
-        ast::AlterTypeBody::AddField { .. }
-            | ast::AlterTypeBody::DropField { .. }
-            | ast::AlterTypeBody::RenameField { .. }
-            | ast::AlterTypeBody::AlterFieldType { .. }
-    )
-}
+/// A change of the fields of the stored statement of a struct type, which
+/// has the fields of the second argument in the schema. Returns false when
+/// the statement changes nothing.
+type Change<'a> = dyn Fn(&mut Vec<ast::TypeField>, &StructDef) -> Result<bool> + 'a;
 
 /// Translates a change of a field of the struct type `type_def`, whose row
-/// in the catalog has the name `row_name`.
+/// in the catalog has the name `row_name`. `None` when `body` is another
+/// form of ALTER TYPE.
 pub(super) fn translate(
     row_name: &str,
     type_def: &TypeDef,
@@ -56,19 +53,46 @@ pub(super) fn translate(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
+) -> Option<Result<()>> {
+    let change: Box<Change> = match body {
+        ast::AlterTypeBody::AddField {
+            field,
+            if_not_exists,
+        } => Box::new(move |fields, _| {
+            add_field(fields, type_def, field, *if_not_exists, row_name, resolver)
+        }),
+        ast::AlterTypeBody::DropField { name, if_exists } => Box::new(move |fields, struct_def| {
+            drop_field(fields, struct_def, type_def, name, *if_exists, resolver)
+        }),
+        ast::AlterTypeBody::RenameField { from, to } => Box::new(move |fields, struct_def| {
+            rename_field(fields, struct_def, type_def, from, to, resolver)
+        }),
+        ast::AlterTypeBody::AlterFieldType { name, field_type } => Box::new(move |fields, _| {
+            alter_field_type(fields, type_def, name, field_type, resolver)
+        }),
+        _ => return None,
+    };
+    Some(change_fields(
+        row_name, type_def, &*change, resolver, connection, program,
+    ))
+}
+
+/// Stores the struct type `type_def` again with the fields that `change`
+/// gives it.
+fn change_fields(
+    row_name: &str,
+    type_def: &TypeDef,
+    change: &Change,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let shown = display_name_of_key(row_name);
     let Some(struct_def) = type_def.struct_def() else {
-        let kind = if type_def.is_domain {
-            "a domain"
-        } else if type_def.is_union() {
-            "a union"
-        } else if type_def.enum_values().is_some() {
-            "an enum"
-        } else {
-            "a type that is not a struct"
-        };
-        bail_parse_error!("cannot change a field of type {shown}: it is {kind}, not a struct");
+        let kind = kind_of(type_def).unwrap_or("a type that is not a struct");
+        bail_parse_error!(
+            "cannot change a field of type {}: it is {kind}, not a struct",
+            type_def.display_name()
+        );
     };
     let dialect = resolver.catalog.dialect.as_ref();
     let Some(ast::Cmd::Stmt(mut stmt)) = crate::dialect::parse_statement(dialect, &type_def.sql)?
@@ -85,27 +109,7 @@ pub(super) fn translate(
     // The schema has one field for each field of the stored statement, in
     // the same order: `TypeDef::from_create_type` makes them so.
     crate::turso_assert_eq!(fields.len(), struct_def.fields.len());
-    let target = FieldTarget {
-        type_key: type_registry_key(row_name),
-        shown: &shown,
-    };
-    let is_changed = match body {
-        ast::AlterTypeBody::AddField {
-            field,
-            if_not_exists,
-        } => add_field(fields, field, *if_not_exists, row_name, &target, resolver)?,
-        ast::AlterTypeBody::DropField { name, if_exists } => {
-            drop_field(fields, type_def, name, *if_exists, &target, resolver)?
-        }
-        ast::AlterTypeBody::RenameField { from, to } => {
-            rename_field(fields, type_def, from, to, &target, resolver)?
-        }
-        ast::AlterTypeBody::AlterFieldType { name, field_type } => {
-            alter_field_type(fields, name, field_type, &target, resolver)?
-        }
-        _ => unreachable!("is_field_change is true for the body"),
-    };
-    if !is_changed {
+    if !change(fields, struct_def)? {
         // IF EXISTS or IF NOT EXISTS found nothing to do in the schema that
         // this connection has. The program of each ALTER TYPE starts a
         // write transaction, which compares the schema cookie, so the
@@ -137,14 +141,6 @@ fn not_a_struct_statement(type_def: &TypeDef) -> LimboError {
     ))
 }
 
-/// The struct type that a statement changes.
-struct FieldTarget<'a> {
-    /// The key of the type in the registry of types.
-    type_key: String,
-    /// The name of the type for a message.
-    shown: &'a str,
-}
-
 /// The position of the field `name` in `fields`. The name is compared
 /// without its quotes and without its case. The place of a dropped field has
 /// no name.
@@ -154,66 +150,78 @@ fn position_of(fields: &[ast::TypeField], name: &str) -> Option<usize> {
         .position(|field| !field.is_dropped() && field.name.as_str().eq_ignore_ascii_case(name))
 }
 
-/// `name` as a new field has it in the stored statement. Fails when the name
-/// is one that is stored with quotes: the schema names a field as its name is
-/// written in the stored statement (see `TypeDef::from_create_type`), so such
-/// a field has the quotes in its name, and `column.name` does not find it.
-/// CREATE TYPE makes such fields. These statements do not make one more.
-fn plain_field_name(name: &ast::Name, target: &FieldTarget) -> Result<ast::Name> {
-    let plain = ast::Name::exact_str(name.as_str());
-    if name.as_str().is_empty() || plain.to_string() != name.as_str() {
+/// `name` as a new field of `type_def` has it in the stored statement. Fails
+/// when the name is one that is stored with quotes: such a field has the
+/// quotes in its name, and `column.name` does not find it. CREATE TYPE makes
+/// such fields. These statements do not make one more.
+fn plain_field_name(name: &ast::Name, type_def: &TypeDef) -> Result<ast::Name> {
+    let Some(plain) = plain_member_name(name) else {
         bail_parse_error!(
             "cannot name a field \"{}\" in type {}: the name is a keyword or needs quotes, and \
              the field would have the quotes in its name",
             name.as_str(),
-            target.shown
+            type_def.display_name()
         );
-    }
+    };
     Ok(plain)
 }
 
-/// The type of a field as the stored statement has it: a name that the
-/// statement has in quotes must not get a second pair.
-fn stored_field_type(written: &ast::Type) -> ast::Type {
-    ast::Type {
-        name: quote_identifier(&column_declared_type(&written.name)),
-        size: None,
-        array_dimensions: 0,
-    }
-}
-
-/// `ADD FIELD`: puts `field` after the fields of the type. Returns false
-/// when the statement changes nothing.
+/// `ADD FIELD`: puts `field` after the fields of the type.
 fn add_field(
     fields: &mut Vec<ast::TypeField>,
+    type_def: &TypeDef,
     field: &ast::TypeField,
     if_not_exists: bool,
     row_name: &str,
-    target: &FieldTarget,
     resolver: &Resolver,
 ) -> Result<bool> {
     let name = field.name.as_str();
+    let shown = type_def.display_name();
     if position_of(fields, name).is_some() {
         if if_not_exists {
             return Ok(false);
         }
-        bail_parse_error!("field {name} of type {} already exists", target.shown);
+        bail_parse_error!("field {name} of type {shown} already exists");
     }
-    let stored_name = plain_field_name(&field.name, target)?;
-    check_new_member_type("field", row_name, target.shown, field, resolver)?;
-    if let Some(key) = find_whole_value_key(resolver, &target.type_key)? {
+    let stored_name = plain_field_name(&field.name, type_def)?;
+    if let Err(error) = check_new_member_type("field", row_name, shown, field, resolver) {
+        return Err(position_word_error(field, resolver.schema()).unwrap_or(error));
+    }
+    if let Some(key) = find_whole_value_key(resolver, &type_def.registry_key())? {
         bail_parse_error!(
-            "cannot add a field to type {}: {key} compares whole values of the type, and a \
+            "cannot add a field to type {shown}: {key} compares whole values of the type, and a \
              value that was stored without the field is not equal to the same value with the \
-             field",
-            target.shown
+             field"
         );
     }
     fields.push(ast::TypeField {
         name: stored_name,
-        field_type: stored_field_type(&field.field_type),
+        field_type: stored_member_type(&field.field_type),
     });
     Ok(true)
+}
+
+/// The error for `ADD FIELD name type FIRST`, `BEFORE x` or `AFTER x`. The
+/// parser of a type reads each word after the name of the field as a word of
+/// the type, so `INT FIRST` gets here as the name of a type. `None` when the
+/// words are the name of a type that exists, or have no such word after the
+/// first one: a type can have the name `first`.
+fn position_word_error(field: &ast::TypeField, schema: &Schema) -> Option<LimboError> {
+    let written = column_declared_type(&field.field_type.name);
+    let is_type = schema.get_type_def_unchecked(&written).is_some()
+        || crate::util::is_builtin_strict_type(&written);
+    let has_position_word = written.split_whitespace().skip(1).any(|word| {
+        ["FIRST", "BEFORE", "AFTER"]
+            .iter()
+            .any(|position| word.eq_ignore_ascii_case(position))
+    });
+    (!is_type && has_position_word).then(|| {
+        LimboError::ParseError(
+            "ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE and \
+             AFTER are not supported"
+                .to_string(),
+        )
+    })
 }
 
 /// `DROP FIELD`: leaves the place of the field, without its name and its
@@ -221,49 +229,45 @@ fn add_field(
 /// bytes that the stored values have for the dropped field.
 fn drop_field(
     fields: &mut [ast::TypeField],
+    struct_def: &StructDef,
     type_def: &TypeDef,
     name: &ast::Name,
     if_exists: bool,
-    target: &FieldTarget,
     resolver: &Resolver,
 ) -> Result<bool> {
     let name = name.as_str();
+    let shown = type_def.display_name();
     let Some(at) = position_of(fields, name) else {
         if if_exists {
             return Ok(false);
         }
-        bail_parse_error!("no such field '{name}' in type {}", target.shown);
+        bail_parse_error!("no such field '{name}' in type {shown}");
     };
     if fields.iter().filter(|field| !field.is_dropped()).count() == 1 {
         bail_parse_error!(
-            "cannot drop field {name} of type {}: it is the only field of the type",
-            target.shown
+            "cannot drop field {name} of type {shown}: it is the only field of the type"
         );
     }
-    if let Some(owner) = find_field_dependent(resolver, type_def, at)? {
-        bail_parse_error!(
-            "cannot drop field {name} of type {}: {owner} depends on it",
-            target.shown
-        );
+    let type_key = type_def.registry_key();
+    if let Some(owner) = find_field_dependent(resolver, &type_key, &struct_def.fields[at].name)? {
+        bail_parse_error!("cannot drop field {name} of type {shown}: {owner} depends on it");
     }
     let to_drop = FieldToDrop {
-        type_key: &target.type_key,
+        type_key: &type_key,
         position: at,
     };
     if let Some(owner) = find_value_at_position(resolver, &to_drop)? {
         bail_parse_error!(
-            "cannot drop field {name} of type {}: {owner} writes a struct_pack() that has a \
+            "cannot drop field {name} of type {shown}: {owner} writes a struct_pack() that has a \
              value at the position of the field, and each statement that runs it would fail. \
-             Write NULL at that position first, or name the fields with struct_set()",
-            target.shown
+             Write NULL at that position first, or name the fields with struct_set()"
         );
     }
-    if let Some(key) = find_whole_value_key(resolver, &target.type_key)? {
+    if let Some(key) = find_whole_value_key(resolver, &type_key)? {
         bail_parse_error!(
-            "cannot drop field {name} of type {}: {key} compares whole values of the type, \
+            "cannot drop field {name} of type {shown}: {key} compares whole values of the type, \
              and a value that was stored with the field is not equal to the same value \
-             without it",
-            target.shown
+             without it"
         );
     }
     fields[at] = ast::TypeField::dropped();
@@ -273,28 +277,25 @@ fn drop_field(
 /// `RENAME FIELD`: the field keeps its position, so no stored value changes.
 fn rename_field(
     fields: &mut [ast::TypeField],
+    struct_def: &StructDef,
     type_def: &TypeDef,
     from: &ast::Name,
     to: &ast::Name,
-    target: &FieldTarget,
     resolver: &Resolver,
 ) -> Result<bool> {
+    let shown = type_def.display_name();
     let Some(at) = position_of(fields, from.as_str()) else {
-        bail_parse_error!("no such field '{}' in type {}", from.as_str(), target.shown);
+        bail_parse_error!("no such field '{}' in type {shown}", from.as_str());
     };
     if position_of(fields, to.as_str()).is_some_and(|other| other != at) {
-        bail_parse_error!(
-            "field {} of type {} already exists",
-            to.as_str(),
-            target.shown
-        );
+        bail_parse_error!("field {} of type {shown} already exists", to.as_str());
     }
-    let stored_name = plain_field_name(to, target)?;
-    if let Some(owner) = find_field_dependent(resolver, type_def, at)? {
+    let stored_name = plain_field_name(to, type_def)?;
+    let type_key = type_def.registry_key();
+    if let Some(owner) = find_field_dependent(resolver, &type_key, &struct_def.fields[at].name)? {
         bail_parse_error!(
-            "cannot rename field {} of type {}: {owner} depends on it",
-            from.as_str(),
-            target.shown
+            "cannot rename field {} of type {shown}: {owner} depends on it",
+            from.as_str()
         );
     }
     fields[at].name = stored_name;
@@ -307,113 +308,59 @@ fn rename_field(
 /// values stay right only when both types store the same kind of value.
 fn alter_field_type(
     fields: &mut [ast::TypeField],
+    type_def: &TypeDef,
     name: &ast::Name,
     field_type: &ast::Type,
-    target: &FieldTarget,
     resolver: &Resolver,
 ) -> Result<bool> {
     let name = name.as_str();
+    let shown = type_def.display_name();
     let Some(at) = position_of(fields, name) else {
-        bail_parse_error!("no such field '{name}' in type {}", target.shown);
+        bail_parse_error!("no such field '{name}' in type {shown}");
     };
-    if field_type.size.is_some() {
-        bail_parse_error!(
-            "the type of field {name} cannot have parameters: {}",
-            field_type.name
-        );
-    }
-    if field_type.is_array() {
-        bail_parse_error!(
-            "the type of field {name} cannot be an array: {}",
-            field_type.name
-        );
-    }
     let schema = resolver.schema();
+    let new_type = check_plain_member_type("field", name, shown, field_type, schema)?;
     let old_name = column_declared_type(&fields[at].field_type.name);
     let new_name = column_declared_type(&field_type.name);
-    if let Some(new_type) = schema.type_registry().get(&type_registry_key(&new_name)) {
-        // An enum has only its labels and a domain has its CHECK, and the
-        // stored values were not checked against either.
-        let kind = if new_type.is_domain {
-            Some("a domain")
-        } else if new_type.enum_values().is_some() {
-            Some("an enum")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            bail_parse_error!(
-                "cannot change the type of field {name} of type {} from {old_name} to \
-                 {new_name}: {new_name} is {kind}, and the stored values are not checked \
-                 against it. Add a field of the new type with ADD FIELD, copy the values with \
-                 UPDATE and struct_set(), then drop this field with DROP FIELD",
-                target.shown
-            );
-        }
+    // An enum has only its labels and a domain has its CHECK, and the stored
+    // values were not checked against either.
+    let unchecked = new_type.filter(|new_type| !new_type.is_struct() && !new_type.is_union());
+    if let Some(kind) = unchecked.and_then(|new_type| kind_of(new_type)) {
+        bail_parse_error!(
+            "cannot change the type of field {name} of type {shown} from {old_name} to \
+             {new_name}: {new_name} is {kind}, and the stored values are not checked against \
+             it. Add a field of the new type with ADD FIELD, copy the values with UPDATE and \
+             struct_set(), then drop this field with DROP FIELD"
+        );
     }
-    let Some(new_class) = storage_class(schema, &new_name)? else {
-        if schema
-            .type_registry()
-            .get(&type_registry_key(&new_name))
-            .is_none()
-        {
-            bail_parse_error!(
-                "unknown datatype for field {name} of type {}: \"{new_name}\"",
-                target.shown
-            );
-        }
-        return Err(cannot_alter_field_type(name, &old_name, &new_name, target));
-    };
-    if storage_class(schema, &old_name)?.as_deref() != Some(new_class.as_str()) {
-        return Err(cannot_alter_field_type(name, &old_name, &new_name, target));
+    let new_class = storage_class(schema, &new_name)?;
+    if new_class.is_none() || storage_class(schema, &old_name)? != new_class {
+        bail_parse_error!(
+            "cannot change the type of field {name} of type {shown} from {old_name} to \
+             {new_name}: the stored values are not changed, so both types must store the same \
+             kind of value (integer, real, text, blob or any). Add a field of the new type with \
+             ADD FIELD, copy the values with UPDATE and struct_set(), then drop this field with \
+             DROP FIELD"
+        );
     }
-    fields[at].field_type = stored_field_type(field_type);
+    fields[at].field_type = stored_member_type(field_type);
     Ok(true)
 }
 
-fn cannot_alter_field_type(
-    name: &str,
-    old_name: &str,
-    new_name: &str,
-    target: &FieldTarget,
-) -> LimboError {
-    LimboError::ParseError(format!(
-        "cannot change the type of field {name} of type {} from {old_name} to {new_name}: the \
-         stored values are not changed, so both types must store the same kind of value \
-         (integer, real, text, blob or any). Add a field of the new type with ADD FIELD, copy \
-         the values with UPDATE and struct_set(), then drop this field with DROP FIELD",
-        target.shown
-    ))
-}
-
-/// How the type with the name `declared` stores a value: `integer`, `real`,
-/// `text`, `blob` or `any`. `None` for a struct type, a union type, a type
-/// over one of them, and a type that does not exist: the bytes of such a
-/// value have a form that only its own type gives.
-fn storage_class(schema: &Schema, declared: &str) -> Result<Option<String>> {
-    let primitive = if schema
-        .type_registry()
-        .get(&type_registry_key(declared))
-        .is_some()
+/// How the type with the name `declared` stores a value. `None` for a struct
+/// type, a union type, a type over one of them, and a type that does not
+/// exist: the bytes of such a value have a form that only its own type
+/// gives.
+fn storage_class(schema: &Schema, declared: &str) -> Result<Option<StrictType>> {
+    // The name of a type that the registry does not have is its own base.
+    let (primitive, chain) = schema.resolve_base_type_chain(declared)?;
+    if chain
+        .iter()
+        .any(|type_def| type_def.is_struct() || type_def.is_union())
     {
-        let (primitive, chain) = schema.resolve_base_type_chain(declared)?;
-        if chain
-            .iter()
-            .any(|type_def| type_def.is_struct() || type_def.is_union())
-        {
-            return Ok(None);
-        }
-        primitive
-    } else {
-        declared.to_lowercase()
-    };
-    Ok(crate::types::StrictType::named(&primitive).map(|_| {
-        if primitive == "int" {
-            "integer".to_string()
-        } else {
-            primitive
-        }
-    }))
+        return Ok(None);
+    }
+    Ok(StrictType::named(&primitive))
 }
 
 /// The struct or union type that the type with the name `declared` is, when
@@ -422,7 +369,15 @@ pub(crate) fn composite_type_named<'a>(
     schema: &'a Schema,
     declared: &str,
 ) -> Option<&'a Arc<TypeDef>> {
-    let mut type_def = schema.get_type_def_unchecked(declared)?;
+    composite_type_of(schema, schema.get_type_def_unchecked(declared)?)
+}
+
+/// The struct or union type that `type_def` is, when it is one, or is a
+/// domain over one.
+pub(crate) fn composite_type_of<'a>(
+    schema: &'a Schema,
+    mut type_def: &'a Arc<TypeDef>,
+) -> Option<&'a Arc<TypeDef>> {
     // A domain over a domain is a short chain. The bound is for a chain that
     // a damaged catalog closes.
     for _ in 0..32 {
@@ -437,29 +392,26 @@ pub(crate) fn composite_type_named<'a>(
     None
 }
 
-/// The type of the field or the variant `member` of `type_def`.
-fn member_type<'a>(
-    schema: &'a Schema,
-    type_def: &TypeDef,
-    member: &str,
-) -> Option<&'a Arc<TypeDef>> {
-    let type_name = type_def
+/// The name of the type of the field or the variant `member` of `type_def`.
+pub(crate) fn member_type_name<'a>(type_def: &'a TypeDef, member: &str) -> Option<&'a str> {
+    type_def
         .find_struct_field(member)
         .map(|(_, field)| field.type_name.as_str())
         .or_else(|| {
             type_def
                 .find_union_variant(member)
                 .map(|(_, variant)| variant.type_name.as_str())
-        })?;
-    composite_type_named(schema, type_name)
+        })
 }
 
-/// The text of a string literal, without its quotes.
-fn string_literal(expr: &ast::Expr) -> Option<String> {
-    match expr {
-        ast::Expr::Literal(ast::Literal::String(text)) => Some(dequote(text)),
-        _ => None,
-    }
+/// The struct or union type of the field or the variant `member` of
+/// `type_def`.
+pub(crate) fn member_type<'a>(
+    schema: &'a Schema,
+    type_def: &TypeDef,
+    member: &str,
+) -> Option<&'a Arc<TypeDef>> {
+    composite_type_named(schema, member_type_name(type_def, member)?)
 }
 
 /// The name and the arguments of a call of the function `expr`.
@@ -474,13 +426,14 @@ fn is_function(name: &str, expected: &str) -> bool {
     name.eq_ignore_ascii_case(expected)
 }
 
-/// Whether `expr` is the literal NULL, also in parentheses.
-fn is_null_literal(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Literal(ast::Literal::Null) => true,
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => is_null_literal(&exprs[0]),
-        _ => false,
-    }
+/// Whether `expr` is a name that the schema did not bind. Each expression
+/// that a table stores is bound when the schema is read, so a table has no
+/// such name. The checks give the safe answer for one.
+fn is_unbound_name(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..)
+    )
 }
 
 /// What an expression does with a value of a struct or union type.
@@ -495,11 +448,12 @@ enum Use {
     NullTest,
 }
 
-/// The expressions that the schema stores for one table, as they are written:
-/// the keys and the WHERE clause of an index, a CHECK constraint, and the
-/// expression of a generated column. Such an expression names only the
-/// columns of its table, so the type of each part of it is known without the
-/// binder.
+/// The expressions that the schema stores for one table, as the schema binds
+/// them (see `Schema::bind_schema_expressions`): the keys and the WHERE
+/// clause of an index, a CHECK constraint, and the expression of a generated
+/// column. In a bound expression a column of the table is `Expr::Column`, and
+/// `column.field` is `Expr::FieldAccess`, so the type of each part is known
+/// and no name is read here.
 struct TableExprs<'a> {
     /// The schema that has the types. A table of an attached database uses
     /// the types of the main database.
@@ -508,21 +462,22 @@ struct TableExprs<'a> {
 }
 
 impl<'a> TableExprs<'a> {
-    fn column(&self, name: &str) -> Option<&'a Column> {
-        self.table
-            .columns()
-            .iter()
-            .find(|column| crate::schema::ident::same(self.types.ident_rules(), &column.name, name))
+    fn new(types: &'a Schema, table: &'a Table) -> Self {
+        Self { types, table }
     }
 
-    fn is_table_name(&self, name: &str) -> bool {
-        crate::schema::ident::same(self.types.ident_rules(), self.table.name(), name)
+    /// The column of the table that `expr` is.
+    fn column_of(&self, expr: &ast::Expr) -> Option<&'a Column> {
+        match expr {
+            ast::Expr::Column { column, .. } => self.table.columns().get(*column),
+            _ => None,
+        }
     }
 
     /// The struct or union type of the values of `column`. A generated
     /// column whose own type is not one has the type of its expression. An
     /// array column has none: no expression takes a field of an element.
-    fn column_type(&self, column: &Column, depth: usize) -> Option<&'a Arc<TypeDef>> {
+    fn column_type(&self, column: &'a Column, depth: usize) -> Option<&'a Arc<TypeDef>> {
         if column.is_array() {
             return None;
         }
@@ -530,7 +485,7 @@ impl<'a> TableExprs<'a> {
             // A generated column cannot name itself, so the depth only
             // bounds a chain that a damaged schema closes.
             column
-                .generated_expr()
+                .bound_generated_expr()
                 .filter(|_| depth < 32)
                 .and_then(|expr| self.expr_type(expr, depth + 1))
         })
@@ -545,19 +500,9 @@ impl<'a> TableExprs<'a> {
     fn expr_type(&self, expr: &ast::Expr, depth: usize) -> Option<&'a Arc<TypeDef>> {
         match expr {
             ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => self.expr_type(&exprs[0], depth),
-            ast::Expr::Id(name) | ast::Expr::Name(name) => self
-                .column(name.as_str())
+            ast::Expr::Column { .. } => self
+                .column_of(expr)
                 .and_then(|column| self.column_type(column, depth)),
-            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => match self.named(expr)? {
-                Named::Column(column, members) => {
-                    let mut type_def = self.column_type(column, depth)?;
-                    for member in members {
-                        type_def = member_type(self.types, type_def, member)?;
-                    }
-                    Some(type_def)
-                }
-                Named::Unknown => None,
-            },
             ast::Expr::FieldAccess { base, field, .. } => {
                 member_type(self.types, self.expr_type(base, depth)?, field.as_str())
             }
@@ -566,7 +511,7 @@ impl<'a> TableExprs<'a> {
                 if (is_function(name, "struct_extract") || is_function(name, "union_extract"))
                     && args.len() == 2
                 {
-                    let member = string_literal(&args[1])?;
+                    let member = extract_string_literal(&args[1]).ok()?;
                     member_type(self.types, self.expr_type(&args[0], depth)?, &member)
                 } else if is_function(name, "struct_set") && args.len() == 3 {
                     self.expr_type(&args[0], depth)
@@ -575,67 +520,6 @@ impl<'a> TableExprs<'a> {
                 }
             }
         }
-    }
-
-    /// What the name `expr` names, or None when `expr` is not a name with
-    /// one, two or three parts. The parts of such a name are read as the
-    /// engine reads them in an expression of a table: `column`,
-    /// `column.field`, `column.member.field`, `table.column`,
-    /// `table.column.field` and `database.table.column`. A name with more
-    /// parts does not parse. The name of the database is not checked: an
-    /// expression of a table names no other table.
-    fn named<'e>(&self, expr: &'e ast::Expr) -> Option<Named<'a, 'e>> {
-        let parts: Vec<&'e str> = match expr {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => vec![name.as_str()],
-            ast::Expr::Qualified(first, second) => vec![first.as_str(), second.as_str()],
-            ast::Expr::DoublyQualified(first, second, third) => {
-                vec![first.as_str(), second.as_str(), third.as_str()]
-            }
-            _ => return None,
-        };
-        // The number of parts before the column: none, the table, or the
-        // database and the table.
-        let mut readings = (0..parts.len()).filter_map(|before| {
-            let is_this_table = match before {
-                0 => true,
-                1 => self.is_table_name(parts[0]),
-                _ => self.is_table_name(parts[1]),
-            };
-            let column = self.column(parts[before]).filter(|_| is_this_table)?;
-            Some(Named::Column(column, parts[before + 1..].to_vec()))
-        });
-        // `table.rowid` and `database.table.rowid`, where no column has the
-        // name: the rowid is an integer.
-        let is_rowid = parts.len() > 1
-            && self.is_table_name(parts[parts.len() - 2])
-            && crate::translate::planner::ROWID_STRS.iter().any(|name| {
-                crate::schema::ident::same(self.types.ident_rules(), name, parts[parts.len() - 1])
-            });
-        Some(match (readings.next(), readings.next()) {
-            (Some(reading), None) => reading,
-            // A name without a part before it that is no column is another
-            // thing than a column: a text in double quotes, or `rowid`.
-            (None, _) if parts.len() == 1 || is_rowid => return None,
-            // No reading, or more than one: a column that has the name of
-            // its table.
-            _ => Named::Unknown,
-        })
-    }
-
-    /// The column that `expr` is: `column`, `table.column` or
-    /// `database.table.column`.
-    fn column_of(&self, expr: &ast::Expr) -> Option<&'a Column> {
-        match self.named(expr)? {
-            Named::Column(column, members) if members.is_empty() => Some(column),
-            Named::Column(..) | Named::Unknown => None,
-        }
-    }
-
-    /// Whether `expr` is a name with more than one part that
-    /// [TableExprs::named] cannot read. The checks give the safe answer for
-    /// such a name.
-    fn is_unknown_name(&self, expr: &ast::Expr) -> bool {
-        matches!(self.named(expr), Some(Named::Unknown))
     }
 
     /// Whether `expr` uses a whole value of a type for which `holds` is true
@@ -745,14 +629,14 @@ impl<'a> TableExprs<'a> {
             {
                 is_used = true;
             }
-            if self.is_unknown_name(expr) {
+            if is_unbound_name(expr) {
                 is_used = true;
             }
             if let Some(column) = self.column_of(expr) {
                 if column.is_array() && own_use != Use::NullTest && holds(&column.ty_str) {
                     is_used = true;
                 }
-                if let Some(generated_expr) = column.generated_expr() {
+                if let Some(generated_expr) = column.bound_generated_expr() {
                     generated.push((generated_expr, own_use));
                 }
             }
@@ -770,60 +654,61 @@ impl<'a> TableExprs<'a> {
     /// Whether a key on `column` compares whole values of a type for which
     /// `holds` is true: the column has such a type, or it is a generated
     /// column whose expression uses such a value.
-    fn key_column_holds(&self, column: &Column, holds: &dyn Fn(&str) -> bool) -> Result<bool> {
+    fn key_column_holds(&self, column: &'a Column, holds: &dyn Fn(&str) -> bool) -> Result<bool> {
         if holds(&column.ty_str) {
             return Ok(true);
         }
-        match column.generated_expr() {
+        match column.bound_generated_expr() {
             Some(expr) => self.uses_whole_value(expr, holds),
             None => Ok(false),
         }
     }
 
-    /// Whether `expr` itself, and not a part of it, names the field `field`
-    /// of the struct type `type_key`.
-    fn names_field_at(&self, expr: &ast::Expr, type_key: &str, field: &FieldNames) -> bool {
-        let is_the_type = |type_def: Option<&Arc<TypeDef>>| {
-            type_def.is_some_and(|type_def| type_def.registry_key() == type_key)
-        };
-        match expr {
-            ast::Expr::Qualified(..) | ast::Expr::DoublyQualified(..) => match self.named(expr) {
-                // Each member of the path is a field of the type before it.
-                Some(Named::Column(column, members)) => {
-                    let mut type_def = self.column_type(column, 0);
-                    members.into_iter().any(|member| {
-                        let is_named = is_the_type(type_def) && field.is(member);
-                        type_def =
-                            type_def.and_then(|type_def| member_type(self.types, type_def, member));
-                        is_named
-                    })
+    /// The first of the columns `names` on which a key compares whole values
+    /// (see [TableExprs::key_column_holds]).
+    fn first_key_column(
+        &self,
+        names: &[String],
+        holds: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<&'a Column>> {
+        for name in names {
+            if let Some((_, column)) = self.table.get_column_by_name(name) {
+                if self.key_column_holds(column, holds)? {
+                    return Ok(Some(column));
                 }
-                Some(Named::Unknown) | None => field.is_named_in(expr),
-            },
-            ast::Expr::FieldAccess {
-                base, field: name, ..
-            } => {
-                field.is(name.as_str())
-                    && (is_the_type(self.composite_type(base)) || self.is_unknown_name(base))
             }
-            _ => function_call(expr).is_some_and(|(name, args)| {
-                (is_function(name, "struct_extract") || is_function(name, "struct_set"))
-                    && args.len() >= 2
-                    && string_literal(&args[1]).is_some_and(|literal| field.is(&literal))
-                    && (is_the_type(self.composite_type(&args[0]))
-                        || self.is_unknown_name(&args[0]))
-            }),
+        }
+        Ok(None)
+    }
+
+    /// Whether `expr` itself, and not a part of it, names the field `field`
+    /// of the struct type `type_key`. A value whose type is not known here
+    /// can be a value of the type, so a field of this name of it counts.
+    /// Only a value of another struct or union type has another field.
+    fn names_field_at(&self, expr: &ast::Expr, type_key: &str, field: &FieldNames) -> bool {
+        match field.value_named_in(expr) {
+            Some(value) => match self.composite_type(value) {
+                Some(type_def) => type_def.registry_key() == type_key,
+                None => true,
+            },
+            None => is_unbound_name(expr) && field.is_named_in(expr),
         }
     }
-}
 
-/// What a name in an expression of a table names (see [TableExprs::named]).
-enum Named<'a, 'e> {
-    /// A column of the table, and the fields or variants that the name takes
-    /// out of its value, from the outside in.
-    Column(&'a Column, Vec<&'e str>),
-    /// The parts of the name have no reading, or more than one.
-    Unknown,
+    /// Whether a part of `expr` names the field (see
+    /// [TableExprs::names_field_at]).
+    fn names_field(&self, expr: &ast::Expr, type_key: &str, field: &FieldNames) -> Result<bool> {
+        let mut is_named = false;
+        walk_expr_with_subqueries(expr, &mut |part| {
+            is_named = is_named || self.names_field_at(part, type_key, field);
+            Ok(if is_named {
+                WalkControl::SkipChildren
+            } else {
+                WalkControl::Continue
+            })
+        })?;
+        Ok(is_named)
+    }
 }
 
 /// The names that an expression can have for one field of a struct type.
@@ -848,6 +733,20 @@ impl<'a> FieldNames<'a> {
         name.eq_ignore_ascii_case(self.stored) || name.eq_ignore_ascii_case(&self.plain)
     }
 
+    /// The value that `expr` takes a field with one of the names out of, or
+    /// sets it in: the `v` of `v.name`, of `struct_extract(v, 'name')` and of
+    /// `struct_set(v, 'name', ...)`.
+    fn value_named_in<'e>(&self, expr: &'e ast::Expr) -> Option<&'e ast::Expr> {
+        if let ast::Expr::FieldAccess { base, field, .. } = expr {
+            return self.is(field.as_str()).then_some(&**base);
+        }
+        let (name, args) = function_call(expr)?;
+        let is_named = (is_function(name, "struct_extract") || is_function(name, "struct_set"))
+            && args.len() >= 2
+            && extract_string_literal(&args[1]).is_ok_and(|literal| self.is(&literal));
+        is_named.then(|| &*args[0])
+    }
+
     /// Whether `expr` names a field with one of the names, of any type. This
     /// is for the expressions whose parts have types that only the binder
     /// knows: the body of a view or of a trigger reads several tables, under
@@ -860,33 +759,61 @@ impl<'a> FieldNames<'a> {
             ast::Expr::DoublyQualified(_, second, third) => {
                 self.is(second.as_str()) || self.is(third.as_str())
             }
-            ast::Expr::FieldAccess { field, .. } => self.is(field.as_str()),
-            _ => function_call(expr).is_some_and(|(name, args)| {
-                (is_function(name, "struct_extract") || is_function(name, "struct_set"))
-                    && args.len() >= 2
-                    && string_literal(&args[1]).is_some_and(|literal| self.is(&literal))
-            }),
+            _ => self.value_named_in(expr).is_some(),
         }
     }
 }
 
+/// An expression that an index stores, as the walk of the schema gives it.
+enum IndexExpr<'a> {
+    /// A key that is an expression, or the WHERE clause, as the schema
+    /// binds it.
+    Bound(&'a ast::Expr),
+    /// The expression of a generated column that is a key. It is checked as
+    /// the expression of the column.
+    OfGeneratedColumn,
+    /// The schema did not bind it.
+    Unbound,
+}
+
+impl<'a> IndexExpr<'a> {
+    /// `expr` is a key or the WHERE clause of `index` as the index stores
+    /// it, and not a part of one.
+    fn of(index: &'a Index, expr: &ast::Expr) -> Self {
+        let key = index.columns.iter().position(|column| {
+            column
+                .expr
+                .as_deref()
+                .is_some_and(|key| std::ptr::eq(key, expr))
+        });
+        let bound = index.bound.as_ref();
+        let bound = match key {
+            Some(position) if index.columns[position].expression().is_none() => {
+                return Self::OfGeneratedColumn;
+            }
+            Some(position) => bound.and_then(|bound| bound.keys.get(position)?.as_ref()),
+            None => bound.and_then(|bound| bound.where_clause.as_ref()),
+        };
+        bound.map_or(Self::Unbound, Self::Bound)
+    }
+}
+
 /// Describes the first stored expression, in any database, that names the
-/// field at `position` of the struct type `type_def`. The expressions of a
-/// table are checked with the types of their parts, so a field of the same
-/// name of another struct type is not found. The body of a view, of a
-/// trigger and of a policy, and the CHECK of a domain, are checked by the
-/// name of the field only (see [FieldNames::is_named_in]).
+/// field `field` of the struct type `type_key`. `field` is the name as the
+/// schema has it. The expressions of a table, other than a DEFAULT, are
+/// checked as the schema binds them, with the types of their parts, so a
+/// field of the same name of another struct type is not found. The DEFAULT
+/// of a column, the body of a view, of a trigger and of a policy, and the
+/// CHECK of a domain, are checked by the name of the field only (see
+/// [FieldNames::is_named_in]). A DEFAULT names no column, so the name is all
+/// that it has.
 fn find_field_dependent(
     resolver: &Resolver,
-    type_def: &TypeDef,
-    position: usize,
+    type_key: &str,
+    field: &str,
 ) -> Result<Option<String>> {
     let types = resolver.schema();
-    let Some(struct_def) = type_def.struct_def() else {
-        return Ok(None);
-    };
-    let field = FieldNames::new(&struct_def.fields[position].name);
-    let type_key = type_def.registry_key();
+    let field = FieldNames::new(field);
     for domain in types
         .type_registry()
         .values()
@@ -912,33 +839,44 @@ fn find_field_dependent(
                 if dependent.is_some() {
                     return Ok(WalkControl::SkipChildren);
                 }
-                // The walk calls this for each part of an expression, so only
-                // the part at hand is checked here.
-                let is_named = match owner {
-                    SchemaExprOwner::ColumnDefault { table, .. }
-                    | SchemaExprOwner::GeneratedColumn { table, .. }
-                    | SchemaExprOwner::CheckConstraint { table, .. } => {
-                        TableExprs { types, table }.names_field_at(expr, &type_key, &field)
+                // The bound form of an expression of a table is checked as
+                // a whole when the walk gets to the expression as it is
+                // written, and the walk then goes on after it. The walk
+                // calls this for each part of every other expression, so
+                // only the part at hand is checked.
+                let index_table = match owner {
+                    SchemaExprOwner::Index(index) => schema.get_table(namespace, &index.table_name),
+                    _ => None,
+                };
+                let bound = match owner {
+                    SchemaExprOwner::GeneratedColumn { table, column } => {
+                        column.bound_generated_expr().map(|bound| (table, bound))
                     }
-                    SchemaExprOwner::Index(index) => {
-                        match schema.get_table(namespace, &index.table_name) {
-                            Some(table) => TableExprs {
-                                types,
-                                table: &table,
-                            }
-                            .names_field_at(expr, &type_key, &field),
-                            None => field.is_named_in(expr),
-                        }
+                    SchemaExprOwner::CheckConstraint { table, constraint } => {
+                        constraint.bound.as_ref().map(|bound| (table, bound))
                     }
-                    SchemaExprOwner::Policy { .. }
+                    SchemaExprOwner::Index(index) => match IndexExpr::of(index, expr) {
+                        IndexExpr::Bound(bound) => index_table.as_deref().zip(Some(bound)),
+                        IndexExpr::OfGeneratedColumn => return Ok(WalkControl::SkipChildren),
+                        IndexExpr::Unbound => None,
+                    },
+                    SchemaExprOwner::ColumnDefault { .. }
+                    | SchemaExprOwner::Policy { .. }
                     | SchemaExprOwner::View(_)
                     | SchemaExprOwner::MaterializedView(_)
-                    | SchemaExprOwner::Trigger(_) => field.is_named_in(expr),
+                    | SchemaExprOwner::Trigger(_) => None,
+                };
+                let (is_named, control) = match bound {
+                    Some((table, bound)) => (
+                        TableExprs::new(types, table).names_field(bound, type_key, &field)?,
+                        WalkControl::SkipChildren,
+                    ),
+                    None => (field.is_named_in(expr), WalkControl::Continue),
                 };
                 if is_named {
                     dependent = Some(owner.to_string());
                 }
-                Ok(WalkControl::Continue)
+                Ok(control)
             },
         )?;
         Ok(dependent)
@@ -999,15 +937,11 @@ fn find_value_at_position(resolver: &Resolver, to_drop: &FieldToDrop) -> Result<
                     let Some(table) = table_named(table_name) else {
                         return false;
                     };
-                    let exprs = TableExprs {
-                        types,
-                        table: table.as_ref(),
-                    };
                     sets.iter().any(|set| {
                         written_values(set).into_iter().any(|(name, value)| {
-                            exprs
-                                .column(name)
-                                .is_some_and(|column| is_refused(value, column))
+                            table
+                                .get_column_by_name(name)
+                                .is_some_and(|(_, column)| is_refused(&value, column))
                         })
                     })
                 };
@@ -1049,18 +983,18 @@ fn find_value_at_position(resolver: &Resolver, to_drop: &FieldToDrop) -> Result<
     })
 }
 
-/// The column names and the values of one assignment of `SET`. `(a, b) =
-/// (1, 2)` has a value for each of its names.
-fn written_values(set: &ast::Set) -> Vec<(&str, &ast::Expr)> {
-    match (set.col_names.as_slice(), &*set.expr) {
-        ([name], value) => vec![(name.as_str(), value)],
-        (names, ast::Expr::Parenthesized(values)) if names.len() == values.len() => names
-            .iter()
-            .zip(values)
-            .map(|(name, value)| (name.as_str(), &**value))
-            .collect(),
-        _ => Vec::new(),
-    }
+/// The column names and the values of one assignment of `SET`, as UPDATE
+/// maps them. `(a, b) = (1, 2)` has a value for each of its names. An
+/// assignment that UPDATE refuses writes nothing.
+fn written_values(set: &ast::Set) -> Vec<(&str, Box<ast::Expr>)> {
+    let Ok(values) = split_update_set_values(set.expr.clone(), set.col_names.len()) else {
+        return Vec::new();
+    };
+    set.col_names
+        .iter()
+        .map(ast::Name::as_str)
+        .zip(values)
+        .collect()
 }
 
 /// The columns and the values of an INSERT that has one row of `VALUES`, as
@@ -1091,6 +1025,32 @@ fn inserted_values<'a>(
         .collect()
 }
 
+/// The keys of the types that are the type `type_key` or hold a value of
+/// it: as a field, as a variant, as the base of a domain, or through a type
+/// that holds it.
+fn types_holding(types: &Schema, type_key: &str) -> FxHashSet<String> {
+    let mut holding = FxHashSet::default();
+    holding.insert(type_key.to_string());
+    loop {
+        let found: Vec<String> = types
+            .type_registry()
+            .iter()
+            .filter(|(key, type_def)| {
+                !holding.contains(*key)
+                    && type_def_references(type_def)
+                        .0
+                        .into_iter()
+                        .any(|name| holding.contains(&type_registry_key(name)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if found.is_empty() {
+            return holding;
+        }
+        holding.extend(found);
+    }
+}
+
 /// Describes the first key, in any database, that compares whole values of
 /// the struct type `type_key`, or of a type that holds a value of it: a
 /// PRIMARY KEY or UNIQUE column, a column of a foreign key on either side of
@@ -1103,29 +1063,28 @@ fn inserted_values<'a>(
 /// not found: it has the same key for each stored form of a value.
 fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<String>> {
     let types = resolver.schema();
-    let holds_named = |declared: &str| type_holds_type(types, declared, type_key);
-    let holds = |declared: &str| holds_named(declared);
+    let holding = types_holding(types, type_key);
+    let holds = |declared: &str| holding.contains(&type_registry_key(declared));
     find_in_any_database(resolver, |schema| {
         for namespace in schema.namespace_ids() {
             for table in schema.tables(namespace) {
-                let exprs = TableExprs {
-                    types,
-                    table: table.as_ref(),
-                };
+                let exprs = TableExprs::new(types, table.as_ref());
                 for column in table.columns() {
-                    let is_unique = table.btree().is_some_and(|btree| {
-                        btree.unique_sets.iter().any(|set| {
-                            set.columns.iter().any(|key| {
-                                crate::schema::ident::same(
-                                    types.ident_rules(),
-                                    &key.name,
-                                    &column.name,
-                                )
+                    let is_unique = || {
+                        table.btree().is_some_and(|btree| {
+                            btree.unique_sets.iter().any(|set| {
+                                set.columns.iter().any(|key| {
+                                    crate::schema::ident::same(
+                                        types.ident_rules(),
+                                        &key.name,
+                                        &column.name,
+                                    )
+                                })
                             })
                         })
-                    });
-                    if (column.primary_key() || is_unique)
-                        && exprs.key_column_holds(column, &holds)?
+                    };
+                    if exprs.key_column_holds(column, &holds)?
+                        && (column.primary_key() || is_unique())
                     {
                         return Ok(Some(format!(
                             "key column {} of table {}",
@@ -1139,20 +1098,29 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                 let Some(table) = schema.get_table(namespace, &index.table_name) else {
                     continue;
                 };
-                let exprs = TableExprs {
-                    types,
-                    table: table.as_ref(),
+                let exprs = TableExprs::new(types, table.as_ref());
+                // An expression that the schema did not bind gets the safe
+                // answer.
+                let uses_whole_value = |bound: Option<&ast::Expr>| match bound {
+                    Some(bound) => exprs.uses_whole_value(bound, &holds),
+                    None => Ok(true),
                 };
+                let bound = index.bound.as_ref();
                 let mut is_whole_value_key = false;
-                for key in &index.columns {
-                    is_whole_value_key |= match (&key.expr, table.columns().get(key.pos_in_table)) {
-                        (Some(expr), _) => exprs.uses_whole_value(expr, &holds)?,
+                for (position, key) in index.columns.iter().enumerate() {
+                    let bound_key = bound.and_then(|bound| bound.keys.get(position)?.as_ref());
+                    // A key that is a generated column is checked as the
+                    // column.
+                    let column = table.columns().get(key.pos_in_table);
+                    is_whole_value_key |= match (key.expression(), column) {
+                        (Some(_), _) => uses_whole_value(bound_key)?,
                         (None, Some(column)) => exprs.key_column_holds(column, &holds)?,
                         (None, None) => false,
                     };
                 }
-                if let Some(where_clause) = &index.where_clause {
-                    is_whole_value_key |= exprs.uses_whole_value(where_clause, &holds)?;
+                if index.where_clause.is_some() {
+                    is_whole_value_key |=
+                        uses_whole_value(bound.and_then(|bound| bound.where_clause.as_ref()))?;
                 }
                 if is_whole_value_key {
                     return Ok(Some(format!(
@@ -1167,10 +1135,6 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
         // error names the PRIMARY KEY of a parent table where it has one.
         for namespace in schema.namespace_ids() {
             for table in schema.tables(namespace) {
-                let exprs = TableExprs {
-                    types,
-                    table: table.as_ref(),
-                };
                 // A foreign key compares the whole value of each of its
                 // columns with the key of the other table, which need not
                 // be a PRIMARY KEY or UNIQUE column of a type that holds
@@ -1179,17 +1143,15 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                 let btree = table.btree();
                 let foreign_keys = btree.iter().flat_map(|btree| btree.foreign_keys.iter());
                 for foreign_key in foreign_keys {
-                    for name in &foreign_key.child_columns {
-                        let Some(column) = exprs.column(name) else {
-                            continue;
-                        };
-                        if exprs.key_column_holds(column, &holds)? {
-                            return Ok(Some(format!(
-                                "foreign key column {} of table {}",
-                                column.name.as_str(),
-                                table.legacy_name()
-                            )));
-                        }
+                    let child = TableExprs::new(types, table.as_ref());
+                    if let Some(column) =
+                        child.first_key_column(&foreign_key.child_columns, &holds)?
+                    {
+                        return Ok(Some(format!(
+                            "foreign key column {} of table {}",
+                            column.name.as_str(),
+                            table.legacy_name()
+                        )));
                     }
                     let Some(parent) = schema.get_table(
                         foreign_key.parent_namespace,
@@ -1197,22 +1159,16 @@ fn find_whole_value_key(resolver: &Resolver, type_key: &str) -> Result<Option<St
                     ) else {
                         continue;
                     };
-                    let parent_exprs = TableExprs {
-                        types,
-                        table: parent.as_ref(),
-                    };
-                    for name in &foreign_key.parent_columns {
-                        let Some(column) = parent_exprs.column(name) else {
-                            continue;
-                        };
-                        if parent_exprs.key_column_holds(column, &holds)? {
-                            return Ok(Some(format!(
-                                "column {} of table {}, which a foreign key of table {} references,",
-                                column.name.as_str(),
-                                parent.legacy_name(),
-                                table.legacy_name()
-                            )));
-                        }
+                    let parent_exprs = TableExprs::new(types, parent.as_ref());
+                    if let Some(column) =
+                        parent_exprs.first_key_column(&foreign_key.parent_columns, &holds)?
+                    {
+                        return Ok(Some(format!(
+                            "column {} of table {}, which a foreign key of table {} references,",
+                            column.name.as_str(),
+                            parent.legacy_name(),
+                            table.legacy_name()
+                        )));
                     }
                 }
             }

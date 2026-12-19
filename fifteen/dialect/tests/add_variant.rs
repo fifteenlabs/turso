@@ -3,16 +3,10 @@
 
 mod common;
 
-use common::{error, old_database, open, open_database, open_for_processes, rows, rows_of};
+use common::{batch, error, old_database, open, open_database, open_for_processes, rows, rows_of};
 use std::time::Instant;
 use tempfile::TempDir;
-use turso::{Builder, Connection};
-
-async fn batch(conn: &Connection, sql: &str) {
-    conn.execute_batch(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
+use turso::Builder;
 
 const SOCIAL: &str = "CREATE TYPE tg AS STRUCT(chat_id BIGINT, name TEXT);
      CREATE TYPE google AS STRUCT(account TEXT, resource TEXT);

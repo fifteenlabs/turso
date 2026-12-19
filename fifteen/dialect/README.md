@@ -469,10 +469,11 @@ The error names the key: `cannot add a field to type telegram_id: key column
 tg of table k compares whole values of the type, ...`.
 
 A column in such an expression can have its table and its database before
-it (`k.tg`, `main.k.tg`), in quotes or not. A name that can be read in two
-ways, as `k.k` in a table `k` with a column `k`, counts as a use of the
-whole value. `hex(tg) IS NULL` is a test of `tg` for NULL and refuses
-nothing.
+it (`k.tg`, `main.k.tg`), in quotes or not. The check reads each expression
+as the schema binds it when it loads the table, so a name that can be read
+in two ways, as `k.k` in a table `k` with a column `k`, is what a statement
+that runs the expression reads there. `hex(tg) IS NULL` is a test of `tg`
+for NULL and refuses nothing.
 
 **What the check reads.** It reads the schema that the connection which
 runs the statement has: the main database, the temporary database of this
@@ -532,19 +533,21 @@ when a stored expression names the field: `cannot rename field chat_id of
 type telegram_id: index contacts_chat depends on it`. Drop the index, the
 view or the trigger first and make it again after the change.
 
-- The keys and the `WHERE` of an index, a CHECK constraint, the expression
-  of a generated column and a column default are checked with the types of
-  their parts. A field of the same name of another struct type is not the
-  field, and it refuses nothing. A column can have its table and its
-  database before it, as `struct_extract(main.k.tg, 'chat_id')` and
-  `k.tg.chat_id`. A name that can be read in two ways is checked by the
-  name of the field only.
-- The body of a view, of a trigger and of a policy, and the CHECK of a
-  domain, are checked by the name of the field only: they read several
-  tables under other names, which only the binder resolves. They refuse the
-  change of each field of this name, of any struct type, also where
-  `table.column` is written with the name. In a run of the fuzz test, 1 895
-  of 138 044 changes of a type were refused for this reason alone.
+- The keys and the `WHERE` of an index, a CHECK constraint and the
+  expression of a generated column are checked as the schema binds them,
+  with the types of their parts. A field of the same name of another struct
+  or union type is not the field, and it refuses nothing. A column can have
+  its table and its database before it, as
+  `struct_extract(main.k.tg, 'chat_id')` and `k.tg.chat_id`. A value whose
+  type the check does not know, as `coalesce(a, b)`, can be a value of the
+  type, so `struct_extract(coalesce(a, b), 'chat_id')` refuses the change.
+- A column default, the body of a view, of a trigger and of a policy, and
+  the CHECK of a domain, are checked by the name of the field only. A
+  default names no column, so the name is all that it has. The others read
+  several tables under other names, which only the binder resolves. They
+  refuse the change of each field of this name, of any struct type, also
+  where `table.column` is written with the name. In a run of the fuzz test,
+  1 895 of 138 044 changes of a type were refused for this reason alone.
 
 ### ALTER FIELD ... TYPE
 
@@ -589,7 +592,7 @@ A field of a struct or union type, and a change to one, are refused too.
 | `ADD FIELD`, `ALTER FIELD`: the type of the field does not exist | `unknown datatype for field f of type name: "t"` |
 | `ADD FIELD`, `ALTER FIELD`: the type has a size or is an array | `the type of field f cannot have parameters`, `... cannot be an array` |
 | `ADD FIELD`: the type of the field holds the struct type itself | `the type of field f cannot hold a value of type name itself` |
-| `ADD FIELD ... FIRST`, `BEFORE`, `AFTER` | `ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE and AFTER are not supported` |
+| `ADD FIELD f type FIRST`, `BEFORE x`, `AFTER x` (a word after the type; alone it is read as the name of a type) | `ADD FIELD puts the new field after the last field of the type: FIRST, BEFORE and AFTER are not supported` |
 | `ADD FIELD ... DEFAULT`, `NOT NULL`, a constraint | `a field of a struct type cannot have a DEFAULT: ...` |
 | `ADD FIELD`, `DROP FIELD`: a key compares whole values | `cannot add a field to type name: key column c of table t compares whole values of the type, ...` |
 | `DROP FIELD`, `RENAME FIELD`, `ALTER FIELD`: no such field | `no such field 'f' in type name` |

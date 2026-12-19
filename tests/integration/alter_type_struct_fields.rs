@@ -1941,6 +1941,13 @@ fn drop_field_refuses_a_stored_struct_pack_with_a_value_at_the_position() {
             "x",
             "trigger tr",
         ),
+        // UPDATE takes the list of values in one more pair of parentheses.
+        (
+            "CREATE TRIGGER tr AFTER UPDATE OF q ON t BEGIN \
+             UPDATE lg SET (n, p) = ((1, struct_pack(1))) WHERE id = new.id; END",
+            "x",
+            "trigger tr",
+        ),
         (
             "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
              INSERT INTO lg(id, n) VALUES (1, 1) \
@@ -2782,4 +2789,152 @@ fn a_prepared_statement_that_had_nothing_to_do_sees_a_later_change() {
         rows(&conn, TYPE_OF_POINT),
         ["CREATE TYPE point AS STRUCT (x INT, DROPPED, DROPPED, y TEXT)"]
     );
+}
+
+/// A value whose type the check does not know can be a value of the type, so
+/// a field of the name of such a value is a dependent. Only a value of
+/// another struct or union type has another field of the name.
+#[test]
+fn a_field_of_a_value_of_an_unknown_type_is_a_dependent() {
+    let conn = memory_conn();
+    run(
+        &conn,
+        &[
+            "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
+            "CREATE TYPE other AS STRUCT(x INT, y TEXT, w INT)",
+            "CREATE TABLE k(id INTEGER PRIMARY KEY, p point, q point, o other, \
+             CHECK (struct_extract(coalesce(p, q), 'y') IS NULL), \
+             CHECK (struct_extract(o, 'x') IS NULL)) STRICT",
+        ],
+    );
+    for change in [
+        "ALTER TYPE point RENAME FIELD y TO yy",
+        "ALTER TYPE point DROP FIELD y",
+        // The value can also be one of this type.
+        "ALTER TYPE other RENAME FIELD y TO yy",
+    ] {
+        assert_error(&conn, change, "a CHECK constraint in table k depends on it");
+    }
+    run(
+        &conn,
+        &[
+            // `o` is a value of the other type, so its field is another one.
+            "ALTER TYPE point RENAME FIELD x TO xx",
+            "ALTER TYPE other RENAME FIELD w TO ww",
+        ],
+    );
+    assert_error(
+        &conn,
+        "ALTER TYPE other RENAME FIELD x TO xx",
+        "a CHECK constraint in table k depends on it",
+    );
+}
+
+/// A word that gives a position in other dialects is refused as one only
+/// after the type of the field. Alone it is the name of a type, and the
+/// statement says that there is no such type.
+#[test]
+fn a_position_word_alone_is_the_name_of_a_type() {
+    let conn = point_conn();
+    for word in ["first", "FIRST", "before", "after"] {
+        assert_error(
+            &conn,
+            &format!("ALTER TYPE point ADD FIELD f {word}"),
+            &format!("unknown datatype for field f of type point: \"{word}\""),
+        );
+    }
+    for statement in [
+        "ALTER TYPE point ADD FIELD g INT FIRST",
+        "ALTER TYPE point ADD FIELD g first FIRST",
+        "ALTER TYPE point ADD FIELD g DOUBLE PRECISION after x",
+    ] {
+        assert_error(
+            &conn,
+            statement,
+            "FIRST, BEFORE and AFTER are not supported",
+        );
+    }
+    // The checks of the field come first.
+    assert_error(
+        &conn,
+        "ALTER TYPE point ADD FIELD x INT FIRST",
+        "field x of type point already exists",
+    );
+    assert_eq!(
+        rows(&conn, TYPE_OF_POINT),
+        ["CREATE TYPE point AS STRUCT(x INT, y TEXT)"]
+    );
+}
+
+/// The expressions of a table of the temporary database and of an attached
+/// database are checked as the expressions of a table of the main database
+/// are: with the types of their columns.
+#[test]
+fn the_expressions_of_a_temporary_and_of_an_attached_table_are_checked() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main.db");
+    let attached = dir.path().join("attached.db");
+    for (create, database) in [
+        ("CREATE TEMP TABLE k", "temp"),
+        ("CREATE TABLE aux.k", "aux"),
+    ] {
+        let _ = std::fs::remove_file(&main);
+        let db = open_with(
+            main.to_str().unwrap(),
+            DatabaseOpts::new().with_attach(true),
+        );
+        let conn = connect(&db);
+        run(
+            &conn,
+            &[
+                "CREATE TYPE point AS STRUCT(x INT, y TEXT)",
+                "CREATE TYPE other AS STRUCT(x INT, y TEXT)",
+                &format!("ATTACH '{}' AS aux", attached.display()),
+                &format!(
+                    "{create}(id INTEGER PRIMARY KEY, p point, o other, n INT, \
+                     g TEXT AS (hex(struct_extract(p, 'x'))), \
+                     CHECK (struct_extract(k.p, 'y') IS NOT NULL), \
+                     CHECK (struct_extract(o, 'y') IS NOT NULL)) STRICT"
+                ),
+            ],
+        );
+        assert_error(
+            &conn,
+            "ALTER TYPE point RENAME FIELD y TO yy",
+            "a CHECK constraint in table k depends on it",
+        );
+        assert_error(
+            &conn,
+            "ALTER TYPE point DROP FIELD x",
+            "generated column g in table k depends on it",
+        );
+        // The field of this name of the other type has no dependent.
+        run(&conn, &["ALTER TYPE other RENAME FIELD x TO xx"]);
+        run(
+            &conn,
+            &[&format!(
+                "CREATE INDEX {database}.k_whole ON k(n) WHERE {database}.k.p = k.p"
+            )],
+        );
+        assert_error(
+            &conn,
+            "ALTER TYPE point ADD FIELD z INT",
+            "index k_whole on table k compares whole values",
+        );
+        run(
+            &conn,
+            &[
+                &format!("DROP INDEX {database}.k_whole"),
+                &format!(
+                    "CREATE INDEX {database}.k_null ON k(n) WHERE k.rowid > 0 AND k.g IS NOT NULL"
+                ),
+                "ALTER TYPE point ADD FIELD z INT",
+                &format!(
+                    "INSERT INTO {database}.k(id, p, o, n) \
+                     VALUES (1, struct_pack(1, 'a', 2), struct_pack(1, 'b'), 1)"
+                ),
+                &format!("DROP TABLE {database}.k"),
+            ],
+        );
+    }
 }
