@@ -628,7 +628,8 @@ fn a_deferred_key_of_a_union_is_checked_at_commit() {
 
 /// The child key need not have the type of the parent key. An action
 /// compares the stored bytes of both, and ON UPDATE CASCADE stores the bytes
-/// of the new parent key in the child column.
+/// of the new parent key in a child column of the same type or of a type
+/// that is no STRUCT or UNION.
 #[test]
 fn a_child_key_of_another_type_gets_the_bytes_of_the_parent_key() {
     let conn = memory_conn();
@@ -644,14 +645,13 @@ fn a_child_key_of_another_type_gets_the_bytes_of_the_parent_key() {
             "CREATE TABLE blobs(k INTEGER PRIMARY KEY, p BLOB REFERENCES parent(id) \
              ON DELETE CASCADE ON UPDATE CASCADE) STRICT",
             "CREATE TABLE wide(k INTEGER PRIMARY KEY, p wider REFERENCES parent(id) \
-             ON DELETE SET NULL ON UPDATE CASCADE) STRICT",
+             ON DELETE SET NULL) STRICT",
             "INSERT INTO parent VALUES (union_value('slack', 'U1'), 'slack')",
             "INSERT INTO parent VALUES (union_value('n', 5), 'n')",
             "INSERT INTO indexed VALUES (union_value('slack', 'U1'), 1)",
             "INSERT INTO indexed VALUES (union_value('n', 5), 2)",
             "INSERT INTO indexed VALUES (union_value('n', 5), 3)",
             "INSERT INTO blobs VALUES (1, x'02020105')",
-            "INSERT INTO wide VALUES (1, union_value('n', 5))",
             "INSERT INTO wide VALUES (2, union_value('slack', 'U1'))",
         ],
     );
@@ -682,10 +682,16 @@ fn a_child_key_of_another_type_gets_the_bytes_of_the_parent_key() {
             &conn,
             "SELECT k, union_tag(p), hex(p), p.n FROM wide ORDER BY k"
         ),
-        ["1|n|02020106|6", "2|slack|0102115531|NULL"]
+        ["2|slack|0102115531|NULL"]
     );
 
-    run(&conn, &["DELETE FROM parent WHERE name = 'n'"]);
+    run(
+        &conn,
+        &[
+            "INSERT INTO wide VALUES (1, union_value('n', 6))",
+            "DELETE FROM parent WHERE name = 'n'",
+        ],
+    );
     assert_eq!(
         rows(&conn, "SELECT k, hex(p) FROM indexed ORDER BY k"),
         ["1|0102115531"]
@@ -719,4 +725,61 @@ fn a_unique_union_column_is_a_parent_key() {
     );
     assert_eq!(rows(&conn, ROWS_OF_CHILD), ["1|n|02020103"]);
     assert_consistent(&conn);
+}
+
+/// ON UPDATE CASCADE stores the bytes of the new parent key in the child
+/// column. A child column of another STRUCT or UNION type could not read
+/// them: a union with fewer variants has no variant for the tag. The update
+/// of the parent key is refused, and each other statement works.
+#[test]
+fn update_does_not_cascade_to_a_child_key_of_another_struct_or_union_type() {
+    for (child_type, type_name) in [
+        (
+            "CREATE TYPE narrow AS UNION(telegram tg, slack TEXT)",
+            "narrow",
+        ),
+        (
+            "CREATE TYPE wider AS UNION(telegram tg, slack TEXT, n BIGINT, r REAL)",
+            "wider",
+        ),
+        ("CREATE TYPE pair AS STRUCT(a INT, b TEXT)", "pair"),
+    ] {
+        let conn = memory_conn();
+        run(&conn, &SOCIAL[..3]);
+        run(
+            &conn,
+            &[
+                child_type,
+                "CREATE TABLE parent(id social PRIMARY KEY, name TEXT) STRICT",
+                &format!(
+                    "CREATE TABLE child(k INTEGER PRIMARY KEY, p {type_name} \
+                     REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE) STRICT"
+                ),
+                "INSERT INTO parent VALUES (union_value('slack', 'U1'), 'one')",
+                "INSERT INTO parent VALUES (union_value('slack', 'U2'), 'two')",
+                "INSERT INTO child VALUES (1, x'0102115531')",
+                // A change of another column of the parent row.
+                "UPDATE parent SET name = 'uno' WHERE name = 'one'",
+            ],
+        );
+        assert_eq!(
+            error_of(
+                &conn,
+                "UPDATE parent SET id = union_value('n', 5) WHERE name = 'uno'"
+            ),
+            format!(
+                "foreign key of table child cannot cascade an update of parent.id to column p: \
+                 the column has type {type_name}, which does not read each value of type \
+                 social. Give both columns the same type"
+            )
+        );
+        assert_eq!(
+            rows(&conn, "SELECT name, hex(id) FROM parent ORDER BY name"),
+            ["two|0102115532", "uno|0102115531"]
+        );
+        assert_eq!(rows(&conn, "SELECT k, hex(p) FROM child"), ["1|0102115531"]);
+        run(&conn, &["DELETE FROM parent WHERE name = 'uno'"]);
+        assert_eq!(rows(&conn, "SELECT count(*) FROM child"), ["0"]);
+        assert_consistent(&conn);
+    }
 }

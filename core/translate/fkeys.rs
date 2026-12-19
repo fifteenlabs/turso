@@ -2019,6 +2019,8 @@ fn generate_fk_action_stmt(
                     // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
 
+                    check_cascade_of_composite_key(fk_ref, column, schema)?;
+
                     Expr::Parameter(ast::Parameter::for_column(
                         fk_param(child_cols.len() + i + 1),
                         action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
@@ -2105,6 +2107,45 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
     }
 }
 
+/// Refuses ON UPDATE CASCADE from a parent key column of a STRUCT or UNION
+/// type to a child key column of another STRUCT or UNION type (fifteen). The
+/// action assigns the stored bytes of the new parent key, and the child
+/// column could not read them: a union with fewer variants has no variant
+/// for the tag. A child column of the type of the parent key, or of a type
+/// that is no STRUCT or UNION, such as BLOB, takes the bytes as they are.
+fn check_cascade_of_composite_key(
+    fk_ref: &ResolvedFkRef,
+    column: &ForeignKeyColumn,
+    schema: &Schema,
+) -> Result<()> {
+    use crate::translate::schema::composite_type_named;
+
+    let parent_column = &fk_ref.parent_table.columns()[column.parent.pos];
+    let child_column = &fk_ref.child_table.columns()[column.child_pos];
+    let (Some(parent_type), Some(child_type)) = (
+        composite_type_named(schema, &parent_column.ty_str),
+        composite_type_named(schema, &child_column.ty_str),
+    ) else {
+        return Ok(());
+    };
+
+    if parent_type.registry_key() != child_type.registry_key() {
+        crate::bail_parse_error!(
+            "foreign key of table {} cannot cascade an update of {}.{} to column {}: the column \
+             has type {}, which does not read each value of type {}. Give both columns the \
+             same type",
+            fk_ref.child_table.name.as_str(),
+            fk_ref.parent_table.name.as_str(),
+            parent_column.name,
+            child_column.name,
+            child_type.display_name(),
+            parent_type.display_name()
+        );
+    }
+
+    Ok(())
+}
+
 /// The parameter with 1-based number `index` of an FK action program.
 fn fk_param(index: usize) -> std::num::NonZeroU32 {
     u32::try_from(index)
@@ -2134,6 +2175,10 @@ fn action_parameter_type(
     // ENCODE and no COERCE, and its values compare as the blobs that it
     // stores. So a parameter without a type compares the stored key value
     // with the child key and assigns it to the child key as it is.
+    //
+    // For a UNION, a parameter of the type would do the same: only the type
+    // inference reads the type of a parameter, and a union has no ENCODE,
+    // DECODE or operator for it to choose. No test tells the two apart.
     let reads_stored_values_unchanged = schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
