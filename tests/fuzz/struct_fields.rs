@@ -880,7 +880,14 @@ mod struct_fields_fuzz {
                 if !rng.random_bool(0.25) {
                     continue;
                 }
-                let Some((sql, fields, _, leaf)) = self.random_leaf(rng, ty, "c") else {
+                // A CHECK can name the column with its table and its
+                // database. A generated column cannot.
+                let base = match (part, rng.random_range(0..3)) {
+                    (0, 1) => format!("{name}.c"),
+                    (0, 2) => format!("main.{name}.c"),
+                    _ => "c".to_string(),
+                };
+                let Some((sql, fields, _, leaf)) = self.random_leaf(rng, ty, &base) else {
                     continue;
                 };
                 match (part, leaf) {
@@ -922,7 +929,7 @@ mod struct_fields_fuzz {
                 return;
             }
             let name = self.model.fresh("o");
-            match rng.random_range(0..8) {
+            match rng.random_range(0..11) {
                 // An index on a field of `c`. The key is a whole value when
                 // the field is a struct.
                 0..=3 => {
@@ -985,6 +992,52 @@ mod struct_fields_fuzz {
                 // An index on a function of the whole value.
                 5 => {
                     self.must(&format!("CREATE INDEX {name} ON {}(hex(c))", table.name));
+                    self.model.dependents.push(Dependent {
+                        object: Some(("INDEX", name)),
+                        table: table.name,
+                        fields: Vec::new(),
+                        by_name: false,
+                        whole: Some(table.ty),
+                        index_expr: None,
+                    });
+                }
+                // A partial index whose WHERE names a field of the column,
+                // with the table and the database before the column.
+                8 | 9 => {
+                    let base = if rng.random_bool(0.5) {
+                        format!("main.{}.c", table.name)
+                    } else {
+                        format!("\"main\".\"{}\".\"c\"", table.name)
+                    };
+                    let Some((sql, fields, _, _)) = self.random_leaf(rng, table.ty, &base) else {
+                        return;
+                    };
+                    self.must(&format!(
+                        "CREATE INDEX {name} ON {}(id) WHERE {sql} IS NOT NULL",
+                        table.name
+                    ));
+                    self.model.dependents.push(Dependent {
+                        object: Some(("INDEX", name)),
+                        table: table.name,
+                        fields,
+                        by_name: false,
+                        whole: None,
+                        index_expr: None,
+                    });
+                }
+                // A partial index whose WHERE compares the whole value,
+                // named in the same way.
+                10 => {
+                    let column = format!("main.{}.c", table.name);
+                    let predicate = match rng.random_range(0..3) {
+                        0 => format!("{column} = {column}"),
+                        1 => format!("hex({column}) > ''"),
+                        _ => format!("{column} IS NOT {}.c", table.name),
+                    };
+                    self.must(&format!(
+                        "CREATE INDEX {name} ON {}(id) WHERE {predicate}",
+                        table.name
+                    ));
                     self.model.dependents.push(Dependent {
                         object: Some(("INDEX", name)),
                         table: table.name,
@@ -1111,9 +1164,26 @@ mod struct_fields_fuzz {
         }
 
         fn drop_field(&mut self, rng: &mut ChaCha8Rng) {
-            let ty = rng.random_range(0..self.model.structs.len());
-            let live = self.model.structs[ty].live();
-            let position = *live.choose(rng).unwrap();
+            let mut ty = rng.random_range(0..self.model.structs.len());
+            let mut live = self.model.structs[ty].live();
+            let mut position = *live.choose(rng).unwrap();
+            // Often the field is one for which a trigger or a DEFAULT
+            // writes a value, so that this refusal is met in each run.
+            let packed: Vec<(usize, usize)> = self
+                .model
+                .sides
+                .iter()
+                .filter_map(|side| side.pack.as_ref())
+                .flat_map(|pack| {
+                    let has_value = pack.has_value.iter().enumerate();
+                    has_value.filter_map(|(at, has_value)| has_value.then_some((pack.ty, at)))
+                })
+                .filter(|(ty, at)| self.model.structs[*ty].fields[*at].name.is_some())
+                .collect();
+            if let (Some(chosen), true) = (packed.choose(rng), rng.random_bool(0.35)) {
+                (ty, position) = *chosen;
+                live = self.model.structs[ty].live();
+            }
             let name = self.model.structs[ty].fields[position]
                 .name
                 .clone()
@@ -1479,6 +1549,12 @@ mod struct_fields_fuzz {
         /// Makes a table beside the ones whose rows the model has, with
         /// one of the things that the schema stores for a table.
         fn create_side(&mut self, rng: &mut ChaCha8Rng) {
+            let kind = rng.random_range(0..7);
+            self.create_side_of(rng, kind);
+        }
+
+        /// A side of the kind `kind`: see the arms below.
+        fn create_side_of(&mut self, rng: &mut ChaCha8Rng, kind: u32) {
             if self.model.sides.len() >= 5 {
                 return;
             }
@@ -1490,7 +1566,7 @@ mod struct_fields_fuzz {
             let mut pack = None;
             let mut whole = None;
             let mut named: Vec<(Vec<(usize, usize)>, bool)> = Vec::new();
-            match rng.random_range(0..5) {
+            match kind {
                 // Columns of arrays of the struct type and of the union
                 // type, and an index that names one of them.
                 0 => {
@@ -1498,7 +1574,17 @@ mod struct_fields_fuzz {
                         "CREATE TABLE {name}(id INTEGER PRIMARY KEY, arr {ty_name}[], us un[]) \
                          STRICT"
                     ));
-                    let (key, of_struct, of_union) = match rng.random_range(0..7) {
+                    let (key, of_struct, of_union) = match rng.random_range(0..9) {
+                        7 => (
+                            format!("(id) WHERE main.{name}.arr = main.{name}.arr"),
+                            true,
+                            false,
+                        ),
+                        8 => (
+                            format!("(id) WHERE main.{name}.arr IS NOT NULL"),
+                            false,
+                            false,
+                        ),
                         0 => ("(array_length(arr))".to_string(), true, false),
                         1 => ("(hex(arr))".to_string(), true, false),
                         2 => (format!("(id) WHERE {name}.arr = {name}.arr"), true, false),
@@ -1558,13 +1644,18 @@ mod struct_fields_fuzz {
                         "CREATE TABLE {name}(id INTEGER PRIMARY KEY, c {ty_name}, \
                          g TEXT AS (hex(c)), h TEXT AS (lower(g))) STRICT"
                     ));
-                    let (key, is_whole) = match rng.random_range(0..6) {
-                        0 => ("(h)", true),
-                        1 => ("(lower(g))", true),
-                        2 => ("(id) WHERE g > 'x'", true),
-                        3 => ("(id) WHERE length(h) > 2", true),
-                        4 => ("(id) WHERE c IS NOT NULL", false),
-                        _ => ("", false),
+                    let (key, is_whole) = match rng.random_range(0..10) {
+                        0 => ("(h)".to_string(), true),
+                        1 => ("(lower(g))".to_string(), true),
+                        2 => ("(id) WHERE g > 'x'".to_string(), true),
+                        3 => ("(id) WHERE length(h) > 2".to_string(), true),
+                        4 => ("(id) WHERE c IS NOT NULL".to_string(), false),
+                        5 => (format!("(id) WHERE main.{name}.g > 'x'"), true),
+                        6 => (format!("(id) WHERE length(main.{name}.h) > 2"), true),
+                        // hex() of a value is NULL when the value is.
+                        7 => (format!("(id) WHERE main.{name}.g IS NOT NULL"), false),
+                        8 => ("(id) WHERE hex(c) IS NULL".to_string(), false),
+                        _ => (String::new(), false),
                     };
                     if !key.is_empty() {
                         self.must(&format!("CREATE INDEX {name}_i ON {name}{key}"));
@@ -1572,6 +1663,27 @@ mod struct_fields_fuzz {
                     if is_whole {
                         whole = Some(ty);
                     }
+                }
+                // A foreign key on a column of the struct type, whose other
+                // side is a BLOB. The parent column need not be a key.
+                5 => {
+                    let (parent, child) = if rng.random_bool(0.7) {
+                        ("BLOB PRIMARY KEY".to_string(), ty_name.clone())
+                    } else {
+                        (ty_name.clone(), "BLOB".to_string())
+                    };
+                    let action = ["", " ON DELETE CASCADE", " ON UPDATE CASCADE"]
+                        .choose(rng)
+                        .unwrap();
+                    self.must(&format!(
+                        "CREATE TABLE {name}_par(k {parent}, n INT) STRICT"
+                    ));
+                    self.must(&format!(
+                        "CREATE TABLE {name}(id INTEGER PRIMARY KEY, \
+                         c {child} REFERENCES {name}_par(k){action}) STRICT"
+                    ));
+                    drop.push(format!("DROP TABLE {name}_par"));
+                    whole = Some(ty);
                 }
                 // A trigger or a DEFAULT that writes struct_pack() to a
                 // column of the struct type, and a trigger that names a
@@ -1609,7 +1721,20 @@ mod struct_fields_fuzz {
                         self.must(&format!(
                             "CREATE TABLE {name}_src(id INTEGER PRIMARY KEY) STRICT"
                         ));
-                        let write = match rng.random_range(0..3) {
+                        // A kind from 10 on names the statement of the
+                        // trigger.
+                        let write_kind = match kind.checked_sub(10) {
+                            Some(write_kind) => write_kind,
+                            None => rng.random_range(0..7),
+                        };
+                        let write = match write_kind {
+                            // The list of columns names the rowid.
+                            3 => format!("INSERT INTO {name}(_rowid_, c) VALUES (NULL, {packed})"),
+                            4 => format!("INSERT INTO {name}(c, oid) VALUES ({packed}, NULL)"),
+                            5 => {
+                                format!("INSERT INTO {name}(\"rowid\", c) VALUES (NULL, {packed})")
+                            }
+                            6 => format!("INSERT INTO {name} VALUES (NULL, {packed})"),
                             0 => format!("INSERT INTO {name}(c) VALUES ({packed})"),
                             1 => format!("UPDATE {name} SET c = {packed}"),
                             _ => format!(
@@ -2228,6 +2353,13 @@ mod struct_fields_fuzz {
         scenario.create_struct(&mut rng);
         scenario.create_union();
         scenario.create_table(&mut rng);
+        // Each scenario has a DEFAULT or a trigger that writes
+        // struct_pack(), and a key that a foreign key makes, from its start.
+        scenario.create_side_of(&mut rng, 3);
+        scenario.create_side_of(&mut rng, 10 + (seed % 7) as u32);
+        if seed % 3 == 0 {
+            scenario.create_side_of(&mut rng, 5);
+        }
         for _ in 0..steps {
             scenario.step(&mut rng);
         }
