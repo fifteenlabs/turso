@@ -1403,8 +1403,8 @@ pub enum ForeignKeyComparison {
 /// Both types must read their stored values unchanged (see
 /// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
 /// ON DELETE or ON UPDATE action gets the stored key values as parameters of
-/// these types. An action fails with an error when a type of one of its
-/// parameters does not.
+/// these types. A parameter of a type that does not, a STRUCT or UNION, has
+/// no type.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyConversion {
     /// From the type of the child key column to that of the parent key column.

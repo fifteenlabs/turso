@@ -2114,8 +2114,8 @@ fn fk_param(index: usize) -> std::num::NonZeroU32 {
 }
 
 /// The custom type of the key column at `pos` of `table`, as a CAST names
-/// it, or None for a column without one. An action parameter of this type
-/// holds a stored key value.
+/// it, or None for a column without one and for a column of a STRUCT or
+/// UNION. An action parameter of this type holds a stored key value.
 fn action_parameter_type(
     table: &BTreeTable,
     pos: usize,
@@ -2130,19 +2130,16 @@ fn action_parameter_type(
     // The action gives the parameter a stored key value, and a parameter
     // holds a value as its type reads it. Only a STRUCT or UNION reads its
     // stored values changed. Neither frontend lets such a type be a key, but
-    // a dialect with custom types can reference a column of one that has no
-    // unique index, so this is an error and not an assertion.
+    // a dialect with custom types does (fifteen). A STRUCT or UNION has no
+    // ENCODE and no COERCE, and its values compare as the blobs that it
+    // stores. So a parameter without a type compares the stored key value
+    // with the child key and assigns it to the child key as it is.
     let reads_stored_values_unchanged = schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
 
     if !reads_stored_values_unchanged {
-        return Err(LimboError::InternalError(format!(
-            "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
-            table.name.as_str(),
-            column.name,
-            column.ty_str
-        )));
+        return Ok(None);
     }
 
     Ok(Some(custom_type.type_name()))
